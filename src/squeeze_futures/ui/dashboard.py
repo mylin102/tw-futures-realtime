@@ -32,23 +32,26 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# 調整整體與指標卡片字體大小：維持內文清楚好讀，同時縮小 st.metric 數字避免 4 欄盤口數字過大擁擠
+# 調整整體與指標卡片字體大小：同步鎖定 Streamlit 1.55 內部 div/p 節點，確保所有 KPI、盤口與權益卡片數字一致縮小
 st.markdown(
     """
 <style>
     html, body, [class*="css"] {
         font-size: 16px !important;
     }
-    [data-testid="stMetricValue"] {
-        font-size: 1.35rem !important;
+    [data-testid="stMetricValue"],
+    [data-testid="stMetricValue"] > div {
+        font-size: 1.25rem !important;
         font-weight: 700 !important;
-        line-height: 1.2 !important;
+        line-height: 1.25 !important;
     }
-    [data-testid="stMetricLabel"] {
+    [data-testid="stMetricLabel"],
+    [data-testid="stMetricLabel"] p {
         font-size: 0.9rem !important;
     }
-    [data-testid="stMetricDelta"] {
-        font-size: 0.85rem !important;
+    [data-testid="stMetricDelta"],
+    [data-testid="stMetricDelta"] > div {
+        font-size: 0.8rem !important;
     }
     .stDataFrame {
         font-size: 15px !important;
@@ -368,16 +371,16 @@ trades_df = load_trades(date_compact, date_iso)
 metrics = calculate_metrics(trades_df, config)
 open_pos = detect_open_position(trades_df)
 
-# 第一列：3:1 期望值核心 KPI（5 欄）
+# 第一列：3:1 期望值核心 KPI（5 欄，均附縮寫提示 help）
 k1, k2, k3, k4, k5 = st.columns(5)
-k1.metric("💰 總淨利 (TWD)", f"{metrics['total_pnl']:+,.0f}")
+k1.metric("💰 總淨利 (TWD)", f"{metrics['total_pnl']:+,.0f}", help="已平倉交易扣除手續費與期交稅後的累計淨損益")
 wr_delta = f"{metrics['win_rate'] - 33.0:+.1f}% vs 33%目標" if metrics["total_trades"] > 0 else None
-k2.metric("🎯 勝率", f"{metrics['win_rate']:.1f}%", delta=wr_delta)
+k2.metric("🎯 勝率", f"{metrics['win_rate']:.1f}%", delta=wr_delta, help="獲利筆數 ÷ 總平倉筆數；3:1 策略目標勝率為 ≥ 33%")
 rr_str = "∞" if metrics["realized_rr"] == float("inf") else f"{metrics['realized_rr']:.2f} : 1"
-k3.metric("⚖️ 實質賺賠比", rr_str)
-k4.metric("📐 期望值 (R)", f"{metrics['expectancy_r']:+.2f}R")
+k3.metric("⚖️ 實質賺賠比", rr_str, help="平均每筆獲利 ÷ 平均每筆虧損（扣成本後的實際 R:R）")
+k4.metric("📐 期望值 (R)", f"{metrics['expectancy_r']:+.2f}R", help="每筆平均淨損益 ÷ 單筆停損風險 1R（60點=600元）；>0 代表長期正期望值")
 pf_str = "∞" if metrics["profit_factor"] == float("inf") else f"{metrics['profit_factor']:.2f}"
-k5.metric("📈 PF / 最大回撤", pf_str, delta=f"MDD {metrics['max_drawdown']:,.0f}" if metrics["max_drawdown"] < 0 else None, delta_color="inverse")
+k5.metric("📈 PF / 最大回撤", pf_str, delta=f"MDD {metrics['max_drawdown']:,.0f}" if metrics["max_drawdown"] < 0 else None, delta_color="inverse", help="PF (Profit Factor 獲利因子) = 總獲利 ÷ 總虧損；MDD (Max Drawdown) = 權益自高點最大回落")
 
 st.divider()
 
@@ -394,11 +397,11 @@ with col_left:
         score_val = float(latest.get("score", 0))
 
         m1, m2, m3 = st.columns(3)
-        m1.metric("最新價", f"{close_px:,.0f}")
-        m2.metric("當日 VWAP", f"{vwap_px:,.0f}", delta=f"{close_px - vwap_px:+.0f}")
-        m3.metric("MTF Score", f"{score_val:+.1f}")
+        m1.metric("最新價", f"{close_px:,.0f}", help="最新 5m K 棒收盤價")
+        m2.metric("當日 VWAP", f"{vwap_px:,.0f}", delta=f"{close_px - vwap_px:+.0f}", help="VWAP (成交量加權平均價)：15:00 夜盤開盤起累計的市場平均成本線")
+        m3.metric("MTF Score", f"{score_val:+.1f}", help="MTF (多週期動能分數，-100~+100)：依 5m(40%)/15m(40%)/1h(20%) 動能方向加權計算")
 
-        # 顯示真實 Bid / Ask / Spread（若有紀錄）
+        # 顯示真實 Bid / Ask / Spread（若有紀錄，附縮寫說明）
         bid_val = latest.get("bid")
         ask_val = latest.get("ask")
         spread_val = latest.get("spread")
@@ -406,19 +409,19 @@ with col_left:
         max_spread = float(exec_cfg.get("max_spread_pts", 5.0))
 
         b1, b2, b3, b4 = st.columns(4)
-        b1.metric("買一 (Bid)", f"{float(bid_val):,.0f}" if pd.notna(bid_val) else "—")
-        b2.metric("賣一 (Ask)", f"{float(ask_val):,.0f}" if pd.notna(ask_val) else "—")
+        b1.metric("買一 (Bid)", f"{float(bid_val):,.0f}" if pd.notna(bid_val) else "—", help="目前盤口最高買價；做空進場與多單停損以此成交")
+        b2.metric("賣一 (Ask)", f"{float(ask_val):,.0f}" if pd.notna(ask_val) else "—", help="目前盤口最低賣價；做多進場與空單停損以此成交")
         if pd.notna(spread_val):
             sp = float(spread_val)
-            b3.metric("盤口價差", f"{sp:.1f} pts", delta="⚠️ 過寬" if sp > max_spread else "正常", delta_color="inverse" if sp > max_spread else "normal")
+            b3.metric("盤口價差", f"{sp:.1f} pts", delta="⚠️ 過寬" if sp > max_spread else "正常", delta_color="inverse" if sp > max_spread else "normal", help="Spread = Ask - Bid；超過上限會拒絕進場以避免滑價")
         else:
-            b3.metric("盤口價差", "—")
+            b3.metric("盤口價差", "—", help="Spread = Ask - Bid；超過上限會拒絕進場以避免滑價")
         if pd.notna(ema_1h_val):
             e1h = float(ema_1h_val)
             trend_lbl = "偏多" if close_px > e1h else "偏空"
-            b4.metric("1h EMA60", f"{e1h:,.0f}", delta=trend_lbl)
+            b4.metric("1h EMA60", f"{e1h:,.0f}", delta=trend_lbl, help="1 小時 60 週期指數均線：大趨勢方向濾網，價格在上方只做多、下方只做空")
         else:
-            b4.metric("1h EMA60", "—")
+            b4.metric("1h EMA60", "—", help="1 小時 60 週期指數均線：大趨勢方向濾網，價格在上方只做多、下方只做空")
 
         # Squeeze / Fired 狀態燈號
         sqz_on = bool(latest.get("sqz_on", False))
@@ -470,6 +473,21 @@ with col_left:
         short_pass = sum(r[4] == "✅" for r in gate_rows)
         st.caption(f"目前達標數：**做多 `{long_pass} / {len(gate_rows)}`** ｜ **做空 `{short_pass} / {len(gate_rows)}`**（全部 ✅ 即觸發進場）")
         st.dataframe(gate_df, use_container_width=True, hide_index=True)
+
+        # 可折疊縮寫與名詞說明卡，方便隨時對照不佔版面
+        with st.expander("📖 縮寫與指標說明"):
+            st.markdown(
+                """
+- **MTF Score（多週期動能分數）**：結合 5m（40%）、15m（40%）、1h（20%）動能方向與強弱的加權分數（-100 ～ +100），達 `≥ +70` 偏多、`≤ -70` 偏空。
+- **VWAP（成交量加權平均價）**：本交易日（15:00 夜盤起算）的市場平均成本線；多單需在上方、空單需在下方。
+- **1h / 15m EMA60**：60 週期指數移動平均線，過濾逆勢進場。
+- **Squeeze / Fired（擠壓突破）**：盤整壓縮為 `ON`，脫離壓縮的第一根 K 棒為 `fired=True`。
+- **mom_state（動能狀態）**：`3` 多頭加速、`2` 多頭轉弱、`1` 空頭轉弱、`0` 空頭加速。
+- **BBO / Spread（五檔買賣價差）**：Best Bid / Offer，模擬做多吃 Ask、做空吃 Bid，價差超標則拒單防滑價。
+- **SL / TP / 1R**：停損（60 點 = 1R = 600 元）、停利（180 點 = 3R，3:1 盈虧比）。
+- **PF / MDD**：Profit Factor（總獲利 ÷ 總虧損）、Max Drawdown（權益最大回撤）。
+"""
+            )
 
         # 價格、VWAP 與 1h EMA60 走勢圖
         if len(market_df) > 1:
