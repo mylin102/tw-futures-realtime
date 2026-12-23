@@ -32,22 +32,26 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# 放大整體字體與指標卡片可讀性（配合使用者偏好較大字體）
+# 調整整體與指標卡片字體大小：維持內文清楚好讀，同時縮小 st.metric 數字避免 4 欄盤口數字過大擁擠
 st.markdown(
     """
 <style>
     html, body, [class*="css"] {
-        font-size: 18px !important;
+        font-size: 16px !important;
     }
     [data-testid="stMetricValue"] {
-        font-size: 2.1rem !important;
+        font-size: 1.35rem !important;
         font-weight: 700 !important;
+        line-height: 1.2 !important;
     }
     [data-testid="stMetricLabel"] {
-        font-size: 1.05rem !important;
+        font-size: 0.9rem !important;
+    }
+    [data-testid="stMetricDelta"] {
+        font-size: 0.85rem !important;
     }
     .stDataFrame {
-        font-size: 16px !important;
+        font-size: 15px !important;
     }
 </style>
 """,
