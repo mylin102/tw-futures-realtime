@@ -173,8 +173,8 @@ def load_config():
     config_path = os.path.join(os.path.dirname(__file__), "..", "config", "trade_config.yaml")
     with open(config_path, 'r', encoding='utf-8') as f: return yaml.safe_load(f)
 
-def save_bar_data(row, score, regime_desc, ticker, ema_1h=None, bbo_quote=None):
-    """將每一棒的指標狀態、1h EMA60 與即時 BBO（bid/ask/spread）存入 CSV 供 Dashboard 顯示"""
+def save_bar_data(row, score, regime_desc, ticker, ema_15m=None, ema_1h=None, bbo_quote=None):
+    """將每一棒的指標狀態、15m/1h EMA60 與即時 BBO（bid/ask/spread）存入 CSV 供 Dashboard 顯示"""
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     log_dir = os.path.join(base_dir, "logs", "market_data")
     os.makedirs(log_dir, exist_ok=True)
@@ -187,6 +187,7 @@ def save_bar_data(row, score, regime_desc, ticker, ema_1h=None, bbo_quote=None):
         "mom_state": [row['mom_state']], "regime": [regime_desc],
         "bull_align": [row['bullish_align']], "bear_align": [row['bearish_align']],
         "in_pb_zone": [row['in_bull_pb_zone'] or row['in_bear_pb_zone']],
+        "ema_15m": [float(ema_15m) if ema_15m is not None and not pd.isna(ema_15m) else None],
         "ema_1h": [float(ema_1h) if ema_1h is not None and not pd.isna(ema_1h) else None],
         "bid": [bbo_quote.bid if bbo_quote is not None and bbo_quote.is_valid else None],
         "ask": [bbo_quote.ask if bbo_quote is not None and bbo_quote.is_valid else None],
@@ -194,8 +195,17 @@ def save_bar_data(row, score, regime_desc, ticker, ema_1h=None, bbo_quote=None):
         "bbo_quality": [bbo_quote.quality if bbo_quote is not None else "NONE"],
     }
     df = pd.DataFrame(data)
-    header = not os.path.exists(file_path)
-    df.to_csv(file_path, mode='a', index=False, header=header)
+    # 若既有 CSV 欄位與新欄位不同（例如新增 ema_15m），改用對齊既有欄位或重寫表頭避免錯位
+    if os.path.exists(file_path):
+        existing_cols = list(pd.read_csv(file_path, nrows=0).columns)
+        if existing_cols != list(df.columns):
+            old_df = pd.read_csv(file_path)
+            combined = pd.concat([old_df, df], ignore_index=True)
+            combined.to_csv(file_path, index=False)
+            return
+        df.to_csv(file_path, mode='a', index=False, header=False)
+    else:
+        df.to_csv(file_path, mode='w', index=False, header=True)
 
 def check_funds_for_live(shioaji, lots, min_margin_per_lot=25000):
     available = shioaji.get_available_margin()
@@ -713,8 +723,9 @@ def run_simulation(ticker="TMF"):
                 if last_5m['opening_bullish']: regime_desc = "STRONG"
                 elif last_5m['opening_bearish']: regime_desc = "WEAK"
                 df_1h_log = processed_data.get("1h")
+                ema_15m_val = last_15m.get("ema_filter") if last_15m is not None else None
                 ema_1h_val = df_1h_log.iloc[-1].get("ema_filter") if (df_1h_log is not None and not df_1h_log.empty) else None
-                save_bar_data(last_5m, score, regime_desc, ticker, ema_1h=ema_1h_val, bbo_quote=bbo_quote)
+                save_bar_data(last_5m, score, regime_desc, ticker, ema_15m=ema_15m_val, ema_1h=ema_1h_val, bbo_quote=bbo_quote)
                 last_processed_bar = timestamp
                 console.print(f"[dim]Bar logged: {timestamp}[/dim]")
 

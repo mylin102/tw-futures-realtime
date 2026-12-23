@@ -427,6 +427,46 @@ with col_left:
         else:
             st.write(f"▶️ Squeeze **OFF**（非首根釋放，等待下次壓縮突破）｜動能狀態：`{mom_state}`")
 
+        # 即時進場門檻檢查表（一眼對照目前數值 vs 3:1 多空進場門檻）
+        st.markdown("#### 🎯 即時進場門檻檢查表（Entry Gate Checklist）")
+        ema_15m_val = latest.get("ema_15m")
+        bbo_q = str(latest.get("bbo_quality", "NONE"))
+        skip_hours = risk_cfg.get("skip_hours", [])
+        bar_ts = market_df.index[-1]
+        in_skip_hr = bool(risk_cfg.get("time_filter_enabled", False) and hasattr(bar_ts, "hour") and bar_ts.hour in skip_hours)
+        filter_mode = strategy_cfg.get("regime_filter", "mid")
+        ema15_buf = 0.002 if filter_mode == "mid" else (0.001 if filter_mode == "strict" else 1.0)
+
+        long_1h_ok = pd.notna(ema_1h_val) and (close_px > float(ema_1h_val))
+        short_1h_ok = pd.notna(ema_1h_val) and (close_px < float(ema_1h_val))
+        long_15m_ok = True if filter_mode == "loose" else (pd.notna(ema_15m_val) and close_px > float(ema_15m_val) * (1 - ema15_buf))
+        short_15m_ok = True if filter_mode == "loose" else (pd.notna(ema_15m_val) and close_px < float(ema_15m_val) * (1 + ema15_buf))
+        long_vwap_ok = close_px > vwap_px
+        short_vwap_ok = close_px < vwap_px
+        long_score_ok = score_val >= entry_score_th
+        short_score_ok = score_val <= -entry_score_th
+        fired_ok = fired if strategy_cfg.get("fired_only", True) else (not sqz_on)
+        long_mom_ok = (mom_state == 3) if strategy_cfg.get("strict_momentum", True) else (mom_state >= 2)
+        short_mom_ok = (mom_state == 0) if strategy_cfg.get("strict_momentum", True) else (mom_state <= 1)
+        bbo_ok = (bbo_q == "BBO_VALID") and pd.notna(spread_val) and (float(spread_val) <= max_spread)
+        time_ok = not in_skip_hr
+
+        gate_rows = [
+            ("1h EMA60 趨勢", f"{close_px:,.0f} vs {float(ema_1h_val):,.0f}" if pd.notna(ema_1h_val) else "暖機中", "Close > 1h EMA / < 1h EMA", "✅" if long_1h_ok else "❌", "✅" if short_1h_ok else "❌"),
+            ("15m EMA60 過濾", f"{close_px:,.0f} vs {float(ema_15m_val):,.0f}" if pd.notna(ema_15m_val) else "尚未紀錄", f"{filter_mode} (±{ema15_buf*100:.1f}%)", "✅" if long_15m_ok else ("—" if pd.isna(ema_15m_val) else "❌"), "✅" if short_15m_ok else ("—" if pd.isna(ema_15m_val) else "❌")),
+            ("夜/日盤 VWAP", f"{close_px:,.0f} vs {vwap_px:,.0f}", "Close > VWAP / < VWAP", "✅" if long_vwap_ok else "❌", "✅" if short_vwap_ok else "❌"),
+            ("MTF Score", f"{score_val:+.1f}", f"≥ +{entry_score_th} / ≤ -{entry_score_th}", "✅" if long_score_ok else "❌", "✅" if short_score_ok else "❌"),
+            ("Squeeze 突破", f"fired={fired} (sqz_on={sqz_on})", "fired == True", "✅" if fired_ok else "❌", "✅" if fired_ok else "❌"),
+            ("動能加速 (mom)", f"{mom_state}", "多 == 3 / 空 == 0", "✅" if long_mom_ok else "❌", "✅" if short_mom_ok else "❌"),
+            ("盤口價差 (BBO)", f"{float(spread_val):.1f} pts ({bbo_q})" if pd.notna(spread_val) else bbo_q, f"BBO_VALID 且 ≤ {max_spread:.0f} pts", "✅" if bbo_ok else "❌", "✅" if bbo_ok else "❌"),
+            ("交易時段過濾", bar_ts.strftime("%H:%M") if hasattr(bar_ts, "strftime") else str(bar_ts), f"避開 {skip_hours}", "✅" if time_ok else "❌", "✅" if time_ok else "❌"),
+        ]
+        gate_df = pd.DataFrame(gate_rows, columns=["條件", "目前數值", "門檻", "做多", "做空"])
+        long_pass = sum(r[3] == "✅" for r in gate_rows)
+        short_pass = sum(r[4] == "✅" for r in gate_rows)
+        st.caption(f"目前達標數：**做多 `{long_pass} / {len(gate_rows)}`** ｜ **做空 `{short_pass} / {len(gate_rows)}`**（全部 ✅ 即觸發進場）")
+        st.dataframe(gate_df, use_container_width=True, hide_index=True)
+
         # 價格、VWAP 與 1h EMA60 走勢圖
         if len(market_df) > 1:
             traces = [
