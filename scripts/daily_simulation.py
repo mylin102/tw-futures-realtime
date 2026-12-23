@@ -747,6 +747,17 @@ def run_simulation(ticker="TMF"):
                         stop_msg = execute_trade("EXIT", sl_fill, timestamp, abs(trader.position), exit_reason="STOP_LOSS")
                         if stop_msg:
                             stop_msg = f"[{sl_info}] " + stop_msg
+                    elif sl_info == "STALE_OR_INVALID_BBO":
+                        # 若持倉期間 BBO 報價短暫失效/過期，停損仍必須回退至 K 棒收盤價檢查（加滑價懲罰），絕不讓部位裸奔
+                        fallback_slip = float(EXEC.get("market_slippage_pts", 1.0))
+                        if trader.position > 0 and trader.current_stop_loss and last_price <= trader.current_stop_loss:
+                            stop_msg = execute_trade("EXIT", last_price - fallback_slip, timestamp, abs(trader.position), exit_reason="STOP_LOSS")
+                            if stop_msg:
+                                stop_msg = "[FALLBACK_SL_CLOSE] " + stop_msg
+                        elif trader.position < 0 and trader.current_stop_loss and last_price >= trader.current_stop_loss:
+                            stop_msg = execute_trade("EXIT", last_price + fallback_slip, timestamp, abs(trader.position), exit_reason="STOP_LOSS")
+                            if stop_msg:
+                                stop_msg = "[FALLBACK_SL_CLOSE] " + stop_msg
                     if not stop_msg:
                         # 限價停利：多單需 bid >= TP、空單需 ask <= TP 才成交
                         tp_fill, tp_info = bbo_sim.check_take_profit_fill(trader.position, trader.entry_price, TAKE_PROFIT_PTS, bbo_quote)

@@ -2,6 +2,8 @@ import os
 import pandas as pd
 import numpy as np
 
+from squeeze_futures.utils.date_utils import get_trading_day  # 依台期所交易日（15:00 夜盤開盤）重置 VWAP 與 day_open
+
 # 預設改用純 Pandas 實作的 Squeeze 計算，避免 pandas_ta 在 macOS 上觸發 Accelerate/LAPACK SIGABRT 崩潰；
 # 若需強制啟用 pandas_ta，可設定環境變數 USE_PANDAS_TA=1
 if os.getenv("USE_PANDAS_TA", "0") == "1":
@@ -14,7 +16,8 @@ else:
 
 
 def _ema(series: pd.Series, length: int) -> pd.Series:
-    return series.ewm(span=length, adjust=False, min_periods=length).mean()
+    # 要求至少 min(length, 20) 根 K 棒暖機，兼顧剛換月合約（約 40~50 根 1h）與避免極少棒數雜訊
+    return series.ewm(span=length, adjust=False, min_periods=min(length, 20)).mean()
 
 
 def _true_range(df: pd.DataFrame) -> pd.Series:
@@ -121,19 +124,24 @@ def calculate_futures_squeeze(
         df.columns = df.columns.get_level_values(-1)
     df.columns = [c.capitalize() for c in df.columns]
 
-    min_required = max(bb_length, ema_slow, lookback, ema_macro)
+    # 放寬最低棒數門檻為 max(bb_length, ema_slow, lookback)，避免 1h 棒數在 60~199 之間時 ema_filter 被誤設為 Close
+    min_required = max(bb_length, ema_slow, lookback)
     if len(df) < min_required:
         df["sqz_on"] = False
         df["momentum"] = 0.0
-        df["vwap"] = df["Close"]
-        df["price_vs_vwap"] = 0.0
+        # 即使棒數不足 min_required，仍依 TAIFEX 交易日累計真實 VWAP，不退化成單根 Close
+        df["date"] = get_trading_day(df.index)
+        tp_vol = df["Close"] * df["Volume"]
+        vol_cum = df["Volume"].groupby(df["date"]).cumsum()
+        df["vwap"] = (tp_vol.groupby(df["date"]).cumsum() / vol_cum).where(vol_cum != 0, df["Close"])
+        df["price_vs_vwap"] = np.where(df["vwap"] != 0, (df["Close"] - df["vwap"]) / df["vwap"], 0.0)
         df["fired"] = False
         df["mom_prev"] = 0.0
         df["mom_state"] = 1
-        df["ema_fast"] = df["Close"]
-        df["ema_slow"] = df["Close"]
-        df["ema_filter"] = df["Close"]
-        df["ema_macro"] = df["Close"]
+        df["ema_fast"] = _ema(df["Close"], ema_fast)
+        df["ema_slow"] = _ema(df["Close"], ema_slow)
+        df["ema_filter"] = _ema(df["Close"], 60)
+        df["ema_macro"] = _ema(df["Close"], ema_macro)
         df["bullish_align"] = False
         df["bearish_align"] = False
         df["recent_high"] = df["Close"]
@@ -157,7 +165,8 @@ def calculate_futures_squeeze(
     res = df.copy()
     res["sqz_on"] = sqz_on
     res["momentum"] = momentum
-    res["date"] = res.index.date
+    # 改用 TAIFEX 交易日分組：15:00 夜盤開盤重置 VWAP 與 day_open，半夜 00:00 不中斷
+    res["date"] = get_trading_day(res.index)
     typical_price_x_volume = res["Close"] * res["Volume"]
     volume_cumsum = res["Volume"].groupby(res["date"]).cumsum()
     res["vwap"] = typical_price_x_volume.groupby(res["date"]).cumsum() / volume_cumsum

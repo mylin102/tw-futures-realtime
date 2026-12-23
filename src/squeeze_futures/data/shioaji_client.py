@@ -256,7 +256,13 @@ class ShioajiClient:
         try:
             contract = self.get_futures_contract(ticker)
             if not contract: return pd.DataFrame()
-            start_date = (datetime.now() - timedelta(days=3)).strftime("%Y-%m-%d")
+            # 依週期動態決定回溯天數，確保 15m/1h 至少有足夠 K 棒計算 EMA60 與指標（原固定 3 天會導致 1h 棒數不足）
+            lookback_days = 3
+            if interval in ("15m", "30m"):
+                lookback_days = 10
+            elif interval in ("60m", "1h"):
+                lookback_days = 30
+            start_date = (datetime.now() - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
             kbars = self.api.kbars(contract, start=start_date)
             df = pd.DataFrame({**kbars})
             if df.empty: return df
