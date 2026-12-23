@@ -13,9 +13,12 @@ from squeeze_futures.data.downloader import download_futures_data
 from squeeze_futures.data.shioaji_client import ShioajiClient
 from squeeze_futures.engine.constants import get_point_value
 from squeeze_futures.engine.simulator import PaperTrader
+from squeeze_futures.engine.bbo_execution import BBOExecutionSimulator  # 真實 Bid/Ask 穿價模擬成交器
 from squeeze_futures.engine.indicators import calculate_futures_squeeze, calculate_mtf_alignment, calculate_atr
 from squeeze_futures.report.notifier import send_email_notification
 from squeeze_futures.data.data_storage import save_kbar, save_trade, get_storage
+from squeeze_futures.data.kbar_writer import RawKbarWriter, consolidate_kbars_to_master  # 盤中原始 K 棒持久化與收盤主檔合併
+from squeeze_futures.utils.date_utils import get_session_date_str  # 台期所交易日判定（夜盤 15:00 起歸屬次一交易日）
 
 console = Console()
 
@@ -44,22 +47,151 @@ def check_trend_breakout_signal(df_5m: pd.DataFrame, df_15m: pd.DataFrame) -> di
     
     return result
 
+def check_take_profit(position: int, entry_price: float, market_price: float, take_profit_pts: float) -> bool:
+    """
+    檢查是否觸發固定停利（3:1 盈虧比模式使用）。
+    當 take_profit_pts <= 0 時表示停用固定停利。
+    """
+    if position == 0 or not take_profit_pts or take_profit_pts <= 0:
+        return False
+    pnl_pts = (market_price - entry_price) * (1 if position > 0 else -1)
+    return pnl_pts >= take_profit_pts
+
+
+def evaluate_entry_signal(
+    df_5m: pd.DataFrame,
+    df_15m: pd.DataFrame,
+    df_1h: pd.DataFrame,
+    score: float,
+    strategy_cfg: dict,
+    risk_cfg: dict,
+    mgmt_cfg: dict,
+    pb_confirm_bars: int = 12,
+) -> tuple[str | None, str]:
+    """
+    根據設定檔評估多空進場訊號（支援 3:1 fired_only + 1h EMA60 + VWAP + 時段過濾）。
+    回傳 (signal, reason)，signal 為 'BUY'、'SELL' 或 None。
+    """
+    last_5m = df_5m.iloc[-1]
+    last_15m = df_15m.iloc[-1]
+    last_price = last_5m["Close"]
+    vwap = last_5m["vwap"]
+    timestamp = last_5m.name
+
+    # 時段過濾（例如避開 21:00、22:00 震盪時段）
+    if risk_cfg.get("time_filter_enabled", False):
+        skip_hours = risk_cfg.get("skip_hours", [])
+        if hasattr(timestamp, "hour") and timestamp.hour in skip_hours:
+            return None, f"skip_hour:{timestamp.hour}"
+
+    # 讀取各項進場開關
+    use_squeeze = strategy_cfg.get("use_squeeze", True)
+    fired_only = strategy_cfg.get("fired_only", False)
+    strict_momentum = strategy_cfg.get("strict_momentum", False)
+    use_vwap_entry = strategy_cfg.get("use_vwap_entry", False)
+    use_pullback = strategy_cfg.get("use_pullback", True)
+    use_1h_ema = strategy_cfg.get("use_1h_ema_filter", False)
+    use_trend_breakout = strategy_cfg.get("use_trend_breakout", False)
+    entry_score = strategy_cfg.get("entry_score", 20)
+    filter_mode = strategy_cfg.get("regime_filter", "mid")
+
+    # 1. Squeeze 進場條件（fired_only=True 時僅在突破釋放當根進場）
+    sqz_ready = bool(last_5m.get("fired", False)) if fired_only else (not bool(last_5m.get("sqz_on", True)))
+    mom_long = (last_5m["mom_state"] == 3) if strict_momentum else (last_5m["mom_state"] >= 2)
+    mom_short = (last_5m["mom_state"] == 0) if strict_momentum else (last_5m["mom_state"] <= 1)
+    vwap_long = (last_price > vwap) if use_vwap_entry else True
+    vwap_short = (last_price < vwap) if use_vwap_entry else True
+
+    sqz_buy = use_squeeze and sqz_ready and (score >= entry_score) and vwap_long and mom_long
+    sqz_sell = use_squeeze and sqz_ready and (score <= -entry_score) and vwap_short and mom_short
+
+    # 2. Pullback 進場條件（受 use_pullback 控制）
+    pb_buy = (
+        use_pullback
+        and df_5m["is_new_high"].tail(pb_confirm_bars).any()
+        and bool(last_5m["in_bull_pb_zone"])
+        and (last_price > last_5m["Open"])
+    )
+    pb_sell = (
+        use_pullback
+        and df_5m["is_new_low"].tail(pb_confirm_bars).any()
+        and bool(last_5m["in_bear_pb_zone"])
+        and (last_price < last_5m["Open"])
+    )
+
+    # 3. 15m 趨勢過濾（loose / mid / strict）
+    if filter_mode == "loose":
+        can_long = True
+        can_short = True
+    elif filter_mode == "mid":
+        can_long = (last_price > last_15m["ema_filter"] * 0.998)
+        can_short = (last_price < last_15m["ema_filter"] * 1.002)
+        if not use_1h_ema:
+            can_long = can_long or bool(last_5m["opening_bullish"])
+            can_short = can_short or bool(last_5m["opening_bearish"])
+    else:  # strict
+        can_long = (last_price > last_15m["ema_filter"] * 0.999)
+        can_short = (last_price < last_15m["ema_filter"] * 1.001)
+        if not use_1h_ema:
+            can_long = can_long or bool(last_5m["opening_bullish"])
+            can_short = can_short or bool(last_5m["opening_bearish"])
+
+    # 4. 1h EMA60 同向趨勢濾網（防止逆大週期趨勢進場）
+    if use_1h_ema:
+        if df_1h is None or df_1h.empty:
+            return None, "missing_1h_data"
+        last_1h = df_1h.iloc[-1]
+        if pd.isna(last_1h["ema_filter"]):
+            return None, "nan_1h_ema"
+        can_long = can_long and (last_price > last_1h["ema_filter"])
+        can_short = can_short and (last_price < last_1h["ema_filter"])
+
+    # 5. 趨勢突破旁路訊號（受 use_trend_breakout 控制）
+    trend_long_confirmed = False
+    trend_short_confirmed = False
+    trend_reasons = []
+    if use_trend_breakout:
+        trend_signal = check_trend_breakout_signal(df_5m, df_15m)
+        trend_long_confirmed = trend_signal["trend_long"]
+        trend_short_confirmed = trend_signal["trend_short"]
+        trend_reasons = trend_signal["reasons"]
+
+    long_confirmed = (sqz_buy or pb_buy) and can_long
+    short_confirmed = (sqz_sell or pb_sell) and can_short
+
+    if (long_confirmed or trend_long_confirmed) and mgmt_cfg.get("allow_long", True):
+        reason = "SQUEEZE_FIRED" if (sqz_buy and fired_only) else ("SQUEEZE" if sqz_buy else ("PULLBACK" if pb_buy else f"TREND:{','.join(trend_reasons)}"))
+        return "BUY", reason
+    if (short_confirmed or trend_short_confirmed) and mgmt_cfg.get("allow_short", True):
+        reason = "SQUEEZE_FIRED" if (sqz_sell and fired_only) else ("SQUEEZE" if sqz_sell else ("PULLBACK" if pb_sell else f"TREND:{','.join(trend_reasons)}"))
+        return "SELL", reason
+
+    return None, "no_signal"
+
+
 def load_config():
     config_path = os.path.join(os.path.dirname(__file__), "..", "config", "trade_config.yaml")
     with open(config_path, 'r', encoding='utf-8') as f: return yaml.safe_load(f)
 
-def save_bar_data(row, score, regime_desc, ticker):
-    """將每一棒的指標狀態存入 CSV"""
+def save_bar_data(row, score, regime_desc, ticker, ema_1h=None, bbo_quote=None):
+    """將每一棒的指標狀態、1h EMA60 與即時 BBO（bid/ask/spread）存入 CSV 供 Dashboard 顯示"""
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     log_dir = os.path.join(base_dir, "logs", "market_data")
     os.makedirs(log_dir, exist_ok=True)
-    date_str = datetime.now().strftime("%Y%m%d")
+    # 使用台期所交易日（夜盤 15:00~05:00 統一歸屬次一交易日，不因跨午夜斷檔）
+    date_str = get_session_date_str(row.name if hasattr(row, "name") else None)
     file_path = os.path.join(log_dir, f"{ticker}_{date_str}_indicators.csv")
     data = {
         "timestamp": [row.name], "close": [row['Close']], "vwap": [row['vwap']], "score": [score],
-        "sqz_on": [row['sqz_on']], "mom_state": [row['mom_state']], "regime": [regime_desc],
+        "sqz_on": [row['sqz_on']], "fired": [bool(row.get('fired', False))],
+        "mom_state": [row['mom_state']], "regime": [regime_desc],
         "bull_align": [row['bullish_align']], "bear_align": [row['bearish_align']],
-        "in_pb_zone": [row['in_bull_pb_zone'] or row['in_bear_pb_zone']]
+        "in_pb_zone": [row['in_bull_pb_zone'] or row['in_bear_pb_zone']],
+        "ema_1h": [float(ema_1h) if ema_1h is not None and not pd.isna(ema_1h) else None],
+        "bid": [bbo_quote.bid if bbo_quote is not None and bbo_quote.is_valid else None],
+        "ask": [bbo_quote.ask if bbo_quote is not None and bbo_quote.is_valid else None],
+        "spread": [bbo_quote.spread if bbo_quote is not None and bbo_quote.is_valid else None],
+        "bbo_quality": [bbo_quote.quality if bbo_quote is not None else "NONE"],
     }
     df = pd.DataFrame(data)
     header = not os.path.exists(file_path)
@@ -123,15 +255,36 @@ def run_simulation(ticker="TMF"):
         exchange_fee_per_side=EXCHANGE_FEE,
         tax_rate=TAX_RATE
     )
+    # 真實 Bid/Ask（BBO）模擬下單設定（參考 tw-trading-unified 穿價成交模型）
+    USE_BBO_SIM = EXEC.get('use_bbo_simulation', True)
+    bbo_sim = BBOExecutionSimulator(
+        max_spread_pts=EXEC.get('max_spread_pts', 5.0),
+        max_quote_age_secs=EXEC.get('max_quote_age_secs', 15.0),
+    )
+
     shioaji = ShioajiClient()
     shioaji.login()
+    if shioaji.is_logged_in:
+        # 註冊 Shioaji 連線事件監聽（斷線標記 / 重連自動重訂五檔）
+        shioaji.setup_event_callback()
     contract = shioaji.get_futures_contract(ticker)
+    if USE_BBO_SIM and shioaji.is_logged_in and contract is not None:
+        if shioaji.subscribe_bidask(contract):
+            console.print(f"[green]✓ Subscribed BidAsk (BBO) for {contract.code} (max_spread={bbo_sim.max_spread_pts} pts)[/green]")
     live_ready = LIVE_TRADING and shioaji.is_logged_in and contract is not None
+    consecutive_empty_polls = 0  # 追蹤盤中連續抓不到即時 K 棒次數，達 2 次觸發自動重連
     if LIVE_TRADING and not live_ready:
         console.print("[bold yellow]LIVE requested, but broker session/contract is unavailable. Falling back to PAPER.[/bold yellow]")
 
     console.print(f"🚀 Squeeze Trader Started - Mode: {'LIVE' if live_ready else 'PAPER'}")
     
+    # 初始化盤中原始 K 棒 append-only 寫入器（依合約與台期所交易日切檔）
+    contract_code = getattr(contract, "code", ticker) if contract is not None else ticker
+    current_trading_day = get_session_date_str()
+    kbar_writer = RawKbarWriter(contract_code, current_trading_day)
+    latest_live_5m = pd.DataFrame()  # 暫存最新即時 5m K 棒，供收盤合併回測主檔
+    master_kbars_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "taifex_raw", "tmf_full_2026.csv")
+
     # ── 啟動時即時抓取並存檔 kbars ──────────────────────────────────────────
     def _snapshot_kbars(tf: str = "5m"):
         """抓取當前 kbars 並存為 CSV 供回測使用（只存 TMF 期貨資料）"""
@@ -139,6 +292,7 @@ def run_simulation(ticker="TMF"):
         if df.empty or df["Close"].median() < 20000:
             # Shioaji 未取得資料或非期貨價格，跳過存檔
             return
+        kbar_writer.write_dataframe(df)  # 同步寫入 logs/raw_kbars/
         out_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "taifex_raw")
         os.makedirs(out_dir, exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -151,6 +305,10 @@ def run_simulation(ticker="TMF"):
     
     has_tp1_hit = False
     last_processed_bar = None
+    last_entry_bar = None  # 記錄最後進場的 K 棒時間，避免同一根 5m K 棒重複進場
+    TAKE_PROFIT_PTS = RISK.get('take_profit_pts', 0)  # 固定停利點數（3:1 模式為 180）
+    TRAILING_ENABLED = RISK.get('trailing_stop_enabled', False)
+    BREAK_EVEN_PTS = RISK.get('break_even_pts', 0)
 
     def execute_trade(signal: str, price: float, ts, lots: int, *, stop_loss=None, break_even_trigger=None, exit_reason: str = None):
         """
@@ -172,14 +330,6 @@ def run_simulation(ticker="TMF"):
                 console.print(f"[bold red][{ts}] Live order failed: {signal} {lots}[/bold red]")
                 return None
 
-        # 記錄交易到儲存系統
-        save_trade({
-            'type': signal,
-            'timestamp': ts,
-            'price': price,
-            'lots': lots,
-        })
-        
         result = trader.execute_signal(
             signal,
             price,
@@ -190,6 +340,20 @@ def run_simulation(ticker="TMF"):
             break_even_trigger=break_even_trigger,
             exit_reason=exit_reason,
         )
+
+        # 在 execute_signal 結算完成後寫入結構化交易紀錄（含實際 PnL 與平倉原因），供 Dashboard 讀取
+        if result:
+            realized_pnl = 0.0
+            if signal in {"EXIT", "PARTIAL_EXIT"} and trader.trades:
+                realized_pnl = float(trader.trades[-1].get("pnl_cash", 0.0))
+            save_trade({
+                'type': signal,
+                'timestamp': ts,
+                'price': float(price),
+                'lots': int(lots),
+                'pnl': round(realized_pnl, 2),
+                'reason': exit_reason or '',
+            })
         
         # 🚀 發送交易通知（LIVE: email, PAPER: console）
         if result:
@@ -433,6 +597,8 @@ def run_simulation(ticker="TMF"):
         console.print("[dim]✉️  Daily report sent[/dim]")
 
     try:
+        wait_for_open = os.getenv("WAIT_FOR_MARKET_OPEN", "0") == "1"  # PM2 常駐模式：休市時等待下一盤開盤而不退出
+        session_was_open = False
         while True:
             market = get_market_status()
             is_weekend_test = os.getenv("WEEKEND_TEST") == "1"
@@ -440,28 +606,66 @@ def run_simulation(ticker="TMF"):
             if not market["open"] and not is_weekend_test:
                 if trader.position != 0:
                     execute_trade("EXIT", trader.entry_price, datetime.now(), abs(trader.position))
-                
-                # 收盤後自動結束（避免無限循環和持續寫 log）
+
+                if session_was_open:
+                    console.print(f"\n[{datetime.now().strftime('%H:%M:%S')}] Market Closed. Saving session report...")
+                    if live_ready:
+                        _send_daily_report(trader, ticker, live_ready)
+                    else:
+                        trader.save_report()
+                    if not latest_live_5m.empty:
+                        consolidate_kbars_to_master(latest_live_5m, master_kbars_path)
+                    session_was_open = False
+
+                if wait_for_open:
+                    # PM2 常駐待機：每 60 秒檢查一次是否開盤，開盤後自動恢復連線與交易
+                    console.print(f"[dim][{datetime.now().strftime('%H:%M:%S')}] Market closed — waiting for next session (08:45 / 15:00)...[/dim]")
+                    time.sleep(60)
+                    continue
+
+                # 單次執行模式：收盤後自動結束
                 console.print(f"\n[{datetime.now().strftime('%H:%M:%S')}] Market Closed. Shutting down...")
-                
-                # 🚀 生成並發送收盤報告（僅 LIVE 模式）
-                if live_ready:
-                    console.print("[dim]Generating daily report...[/dim]")
-                    _send_daily_report(trader, ticker, live_ready)
-                else:
-                    console.print("[dim]Saving final report...[/dim]")
-                    trader.save_report()
-                
                 shioaji.logout()
                 console.print("[green]✓ Trader shutdown complete.[/green]")
                 break  # 退出無限循環
+
+            session_was_open = True
+
+            # 跨盤換交易日（例如 15:00 夜盤開盤）時，自動輪替 RawKbarWriter 至新交易日檔案
+            active_trading_day = get_session_date_str()
+            if active_trading_day != current_trading_day:
+                kbar_writer.close()
+                current_trading_day = active_trading_day
+                contract_code = getattr(contract, "code", ticker) if contract is not None else ticker
+                kbar_writer = RawKbarWriter(contract_code, current_trading_day)
             
+            # 0. 若偵測到 Shioaji 斷線事件，立即嘗試重建新 session 並恢復五檔訂閱
+            if not is_weekend_test and (shioaji.connection_dropped or not shioaji.is_logged_in):
+                console.print("[bold yellow]🔌 Shioaji session dropped — triggering auto-reconnect...[/bold yellow]")
+                new_contract = shioaji.reconnect(ticker, resubscribe_bidask=USE_BBO_SIM)
+                if new_contract is not None:
+                    contract = new_contract
+                    live_ready = LIVE_TRADING and shioaji.is_logged_in and contract is not None
+                    consecutive_empty_polls = 0
+                    console.print(f"[bold green]✅ Shioaji reconnected ({getattr(contract, 'code', ticker)})[/bold green]")
+                else:
+                    console.print("[bold red]❌ Shioaji reconnect failed, will retry next cycle[/bold red]")
+                    time.sleep(POLL_INTERVAL)
+                    continue
+
             # 1. 抓取數據
             processed_data = {}
+            got_live_5m = False
             for tf in ["5m", "15m", "1h"]:
                 df = shioaji.get_kline(ticker, interval=tf)
-                if df.empty:
-                    # fallback: 用最新的 taifex CSV（不用 yfinance，避免網路問題）
+                from_live = not df.empty and df["Close"].median() > 20000
+                if from_live and tf == "5m":
+                    got_live_5m = True
+                    # 盤中先將即時 5m K 棒追加落盤（去重），避免重啟或斷線漏資料
+                    kbar_writer.write_dataframe(df)
+                    latest_live_5m = df
+                if df.empty and is_weekend_test:
+                    # 僅在 WEEKEND_TEST Dry Run 模式才退回讀取本機歷史 CSV，盤中絕不拿舊 CSV 交易
                     import glob as _glob
                     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
                     candidates = sorted(_glob.glob(os.path.join(base, "data", "taifex_raw", "TMF_5m_*.csv")))
@@ -477,8 +681,21 @@ def run_simulation(ticker="TMF"):
                 if not df.empty:
                     processed_data[tf] = calculate_futures_squeeze(df, bb_length=STRATEGY["length"], **PB_ARGS)
 
+            # 盤中連續 2 次抓不到即時 5m K 棒時，標記斷線以於下一輪觸發自動重連
+            if not is_weekend_test:
+                if got_live_5m:
+                    consecutive_empty_polls = 0
+                else:
+                    consecutive_empty_polls += 1
+                    console.print(f"[yellow]⚠️ No live 5m kbars ({consecutive_empty_polls}/2)[/yellow]")
+                    if consecutive_empty_polls >= 2:
+                        shioaji.connection_dropped = True
+                    time.sleep(POLL_INTERVAL)
+                    continue
+
             if "5m" not in processed_data or "15m" not in processed_data:
                 if is_weekend_test: break
+                time.sleep(POLL_INTERVAL)
                 continue
                 
             df_5m, df_15m = processed_data["5m"], processed_data["15m"]
@@ -487,12 +704,17 @@ def run_simulation(ticker="TMF"):
             last_price, vwap = last_5m['Close'], last_5m['vwap']
             timestamp = last_5m.name
             
-            # --- 🚀 紀錄數據 ---
+            # 取得即時真實 Bid/Ask 五檔報價（PAPER 模式下以真實盤口價模擬成交，而非理想收盤價）
+            bbo_quote = shioaji.get_bbo_quote(contract, max_age_secs=bbo_sim.max_quote_age_secs) if (USE_BBO_SIM and not live_ready) else None
+
+            # --- 🚀 紀錄數據（含 1h EMA60 與即時 BBO 盤口，供 Dashboard 顯示） ---
             if last_processed_bar != timestamp:
                 regime_desc = "NORMAL"
                 if last_5m['opening_bullish']: regime_desc = "STRONG"
                 elif last_5m['opening_bearish']: regime_desc = "WEAK"
-                save_bar_data(last_5m, score, regime_desc, ticker)
+                df_1h_log = processed_data.get("1h")
+                ema_1h_val = df_1h_log.iloc[-1].get("ema_filter") if (df_1h_log is not None and not df_1h_log.empty) else None
+                save_bar_data(last_5m, score, regime_desc, ticker, ema_1h=ema_1h_val, bbo_quote=bbo_quote)
                 last_processed_bar = timestamp
                 console.print(f"[dim]Bar logged: {timestamp}[/dim]")
 
@@ -501,18 +723,45 @@ def run_simulation(ticker="TMF"):
                 break
 
             # (核心交易邏輯...)
-            # --- 2. 風控與分批平倉 ---
+
+            # --- 2. 風控、固定停利與分批平倉 ---
             if trader.position != 0:
-                trader.update_trailing_stop(last_price)
-                if TP['enabled'] and abs(trader.position) == MGMT['lots_per_trade'] and not has_tp1_hit:
+                # 僅在啟用移動停損或保本停損時才更新動態停損價
+                if TRAILING_ENABLED or BREAK_EVEN_PTS > 0:
+                    trader.update_trailing_stop(last_price)
+
+                # 分批停利（3:1 模式下為關閉）
+                if TP.get('enabled', False) and abs(trader.position) == MGMT['lots_per_trade'] and not has_tp1_hit:
                     pnl_pts = (last_price - trader.entry_price) * (1 if trader.position > 0 else -1)
                     if pnl_pts >= TP['tp1_pts']:
                         msg = execute_trade("PARTIAL_EXIT", last_price, timestamp, TP['tp1_lots'], exit_reason="TP1")
                         if msg:
                             has_tp1_hit = True; trader.current_stop_loss = trader.entry_price
 
-                stop_msg = check_stop_loss(timestamp, last_price)
-                if not stop_msg and RISK["exit_on_vwap"]:
+                # 優先檢查固定停損，再檢查固定停利（3:1 TP），最後才看 VWAP 出場
+                stop_msg = None
+                if USE_BBO_SIM and not live_ready:
+                    # BBO 模式：多單用 bid 觸發停損並以實際 bid 成交；空單用 ask 觸發停損並以實際 ask 成交
+                    sl_fill, sl_info = bbo_sim.check_stop_loss_fill(trader.position, trader.current_stop_loss, bbo_quote)
+                    if sl_fill is not None:
+                        stop_msg = execute_trade("EXIT", sl_fill, timestamp, abs(trader.position), exit_reason="STOP_LOSS")
+                        if stop_msg:
+                            stop_msg = f"[{sl_info}] " + stop_msg
+                    if not stop_msg:
+                        # 限價停利：多單需 bid >= TP、空單需 ask <= TP 才成交
+                        tp_fill, tp_info = bbo_sim.check_take_profit_fill(trader.position, trader.entry_price, TAKE_PROFIT_PTS, bbo_quote)
+                        if tp_fill is not None:
+                            stop_msg = execute_trade("EXIT", tp_fill, timestamp, abs(trader.position), exit_reason="TAKE_PROFIT")
+                            if stop_msg:
+                                stop_msg = f"[{tp_info}] " + stop_msg
+                else:
+                    stop_msg = check_stop_loss(timestamp, last_price)
+                    if not stop_msg and check_take_profit(trader.position, trader.entry_price, last_price, TAKE_PROFIT_PTS):
+                        tp_price = trader.entry_price + (TAKE_PROFIT_PTS if trader.position > 0 else -TAKE_PROFIT_PTS)
+                        stop_msg = execute_trade("EXIT", tp_price, timestamp, abs(trader.position), exit_reason="TAKE_PROFIT")
+                        if stop_msg:
+                            stop_msg = "[TP 3:1] " + stop_msg
+                if not stop_msg and RISK.get("exit_on_vwap", False):
                     if (trader.position > 0 and last_price < vwap and not last_5m['opening_bullish']) or \
                        (trader.position < 0 and last_price > vwap and not last_5m['opening_bearish']):
                         stop_msg = execute_trade("EXIT", last_price, timestamp, abs(trader.position), exit_reason="VWAP")
@@ -523,8 +772,8 @@ def run_simulation(ticker="TMF"):
                     console.print(f"[bold yellow][{timestamp}] {stop_msg}[/bold yellow]")
                     has_tp1_hit = False
 
-            # --- 3. 進場邏輯 ---
-            if trader.position == 0:
+            # --- 3. 進場邏輯（使用統一的 evaluate_entry_signal，並避免同根 K 棒重複進場） ---
+            if trader.position == 0 and last_entry_bar != timestamp:
                 has_tp1_hit = False
                 
                 # 計算停損點數
@@ -542,55 +791,45 @@ def run_simulation(ticker="TMF"):
                 else:
                     stop_loss_pts = RISK["stop_loss_pts"]
 
-                # 【放寬進場條件】
-                # 原：mom_state == 3 (多頭動能增強) / mom_state == 0 (空頭動能增強)
-                # 新：mom_state >= 2 (多頭動能強或持平) / mom_state <= 1 (空頭動能強或持平)
-                sqz_buy = (not last_5m['sqz_on']) and score >= STRATEGY["entry_score"] and True and last_5m["mom_state"] >= 2  # VWAP check disabled for entry
-                pb_buy = df_5m['is_new_high'].tail(PB_CONFIRM_BARS).any() and last_5m['in_bull_pb_zone'] and last_price > last_5m['Open']
-                sqz_sell = (not last_5m['sqz_on']) and score <= -STRATEGY["entry_score"] and True and last_5m["mom_state"] <= 1  # VWAP check disabled for entry
-                pb_sell = df_5m['is_new_low'].tail(PB_CONFIRM_BARS).any() and last_5m['in_bear_pb_zone'] and last_price < last_5m['Open']
+                df_1h = processed_data.get("1h")
+                entry_sig, entry_reason = evaluate_entry_signal(
+                    df_5m=df_5m,
+                    df_15m=df_15m,
+                    df_1h=df_1h,
+                    score=score,
+                    strategy_cfg=STRATEGY,
+                    risk_cfg=RISK,
+                    mgmt_cfg=MGMT,
+                    pb_confirm_bars=PB_CONFIRM_BARS,
+                )
 
-                # 【趨勢過濾 - 根據 regime_filter 設定】
-                # loose: 完全禁用趨勢過濾
-                # mid: 15m EMA filter ±0.2%
-                # strict: 15m EMA filter ±0.1%
-                if FILTER_MODE == "loose":
-                    can_long = True
-                    can_short = True
-                elif FILTER_MODE == "mid":
-                    can_long = (last_15m['Close'] > last_15m['ema_filter'] * 0.998) or last_5m['opening_bullish']
-                    can_short = (last_15m['Close'] < last_15m['ema_filter'] * 1.002) or last_5m['opening_bearish']
-                else:  # strict
-                    can_long = (last_15m['Close'] > last_15m['ema_filter'] * 0.999) or last_5m['opening_bullish']
-                    can_short = (last_15m['Close'] < last_15m['ema_filter'] * 1.001) or last_5m['opening_bearish']
-
-                # 【趨勢突破確認】
-                trend_signal = check_trend_breakout_signal(df_5m, df_15m)
-                
-                # 進場邏輯：Squeeze 信號 + 趨勢突破確認
-                # 多頭：Squeeze 多頭 OR 趨勢突破多頭
-                long_confirmed = (sqz_buy or pb_buy) and can_long
-                trend_long_confirmed = trend_signal['trend_long']
-                
-                # 空頭：Squeeze 空頭 OR 趨勢突破空頭
-                short_confirmed = (sqz_sell or pb_sell) and can_short
-                trend_short_confirmed = trend_signal['trend_short']
-                
-                if (long_confirmed or trend_long_confirmed) and MGMT["allow_long"]:
+                if entry_sig in ("BUY", "SELL"):
                     if not live_ready or check_funds_for_live(shioaji, MGMT["lots_per_trade"]):
-                        if trend_long_confirmed:
-                            console.print(f"[dim]📈 Trend Breakout LONG: {', '.join(trend_signal['reasons'])}[/dim]")
-                        execute_trade("BUY", last_price, timestamp, MGMT["lots_per_trade"], stop_loss=stop_loss_pts, break_even_trigger=RISK["break_even_pts"])
-                elif (short_confirmed or trend_short_confirmed) and MGMT["allow_short"]:
-                    if not live_ready or check_funds_for_live(shioaji, MGMT["lots_per_trade"]):
-                        if trend_short_confirmed:
-                            console.print(f"[dim]📉 Trend Breakout SHORT: {', '.join(trend_signal['reasons'])}[/dim]")
-                        execute_trade("SELL", last_price, timestamp, MGMT["lots_per_trade"], stop_loss=stop_loss_pts, break_even_trigger=RISK["break_even_pts"])
+                        fill_price = last_price
+                        fill_note = "CLOSE"
+                        if USE_BBO_SIM and not live_ready:
+                            # 真實 BBO 穿價模擬：BUY 吃 ask、SELL 吃 bid；若無效/過期/價差過寬則拒絕進場
+                            fill_price, fill_note = bbo_sim.simulate_entry(entry_sig, bbo_quote)
+                            if fill_price is None:
+                                console.print(f"[yellow][{timestamp}] ⏸ Entry blocked by BBO guard ({fill_note}) for {entry_sig} ({entry_reason})[/yellow]")
+                                fill_price = None
+                        if fill_price is not None:
+                            console.print(f"[dim]🎯 Entry Signal ({entry_reason}): {entry_sig} @ {fill_price:.0f} [{fill_note}] | score={score:.1f} | SL={stop_loss_pts} / TP={TAKE_PROFIT_PTS}[/dim]")
+                            be_arg = BREAK_EVEN_PTS if BREAK_EVEN_PTS > 0 else None
+                            res = execute_trade(entry_sig, fill_price, timestamp, MGMT["lots_per_trade"], stop_loss=stop_loss_pts, break_even_trigger=be_arg)
+                            if res:
+                                last_entry_bar = timestamp
 
             time.sleep(POLL_INTERVAL)
 
     except KeyboardInterrupt: pass
-    finally: trader.save_report(); shioaji.logout()
+    finally:
+        # 結束時關閉原始 K 棒寫入器，並將本次抓到的即時 5m K 棒合併進回測主檔
+        kbar_writer.close()
+        if not latest_live_5m.empty:
+            total_rows = consolidate_kbars_to_master(latest_live_5m, master_kbars_path)
+            console.print(f"[dim]💾 Consolidated live kbars → {master_kbars_path} (total {total_rows} rows)[/dim]")
+        trader.save_report(); shioaji.logout()
 
 if __name__ == "__main__":
     run_simulation("TMF")

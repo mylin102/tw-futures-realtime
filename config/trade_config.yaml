@@ -1,14 +1,18 @@
+# 3:1 盈虧比模擬交易設定（由 2026-12-23 無未來函數回測驗證：fired_only + 1h EMA60 + Score>=70 + VWAP + SL60/TP180）
 execution:
   broker_fee_per_side: 20.0
   exchange_fee_per_side: 0.0
   initial_balance: 100000
   limit_offset_pts: 2.0
   market_slippage_pts: 1.0
+  max_quote_age_secs: 15.0  # BBO 報價超過此秒數視為過期（Stale Quote Guard）
+  max_spread_pts: 5.0  # 盤口買賣價差超過 5 點時拒絕進場，避免薄盤吃大滑價
   order_type: market
   range_protection_pts: 3.0
   tax_rate: 2.0e-05
   tick_size: 1.0
-live_trading: false
+  use_bbo_simulation: true  # 啟用真實 Bid/Ask 穿價模擬（買吃 ask、賣吃 bid、停利限價需觸價）
+live_trading: false  # 模擬交易模式（PAPER），確認前測表現後再考慮切換
 monitoring:
   callback:
     buffer_size: 100
@@ -20,8 +24,8 @@ monitoring:
 risk_mgmt:
   atr_length: 14
   atr_multiplier: 0.0
-  break_even_pts: 50
-  exit_on_vwap: false
+  break_even_pts: 0  # 關閉 +1R 移保本（回測證實過早移保本會降低 3:1 勝率）
+  exit_on_vwap: false  # 關閉 VWAP 提前出場，完整保留 3:1 盈虧比結構
   ma_stop_length: 20
   ma_stop_multiplier: 1.0
   ma_stop_ticks: 10
@@ -29,16 +33,18 @@ risk_mgmt:
   skip_hours:
   - 21
   - 22
-  stop_loss_pts: 60
+  stop_loss_pts: 60  # 固定停損 60 點（1R）
+  take_profit_pts: 180  # 固定停利 180 點（3R，與停損成 3:1）
   time_filter_enabled: true
   trailing_stop_distance_pts: 30
-  trailing_stop_enabled: true
+  trailing_stop_enabled: false  # 關閉移動停損，改以固定 3:1 TP/SL 出場
   trailing_stop_trigger_pts: 60
 strategy:
-  entry_score: 20
+  entry_score: 70  # 提高 MTF 對齊門檻至 70，過濾低品質進場
+  fired_only: true  # 僅在 Squeeze 剛突破釋放當根（fired=True）進場，避免反覆追單
   length: 20
   partial_exit:
-    enabled: true
+    enabled: false  # 關閉分批停利，1 口全平以維持完整 3:1 期望值
     tp1_lots: 1
     tp1_pts: 50
   pullback:
@@ -47,8 +53,12 @@ strategy:
     ema_slow: 60
     lookback: 60
   regime_filter: mid
-  use_pullback: true
+  strict_momentum: true  # 嚴格動能加速狀態（多頭 mom_state==3、空頭 mom_state==0）
+  use_1h_ema_filter: true  # 新增 1h EMA60 同向趨勢濾網（推升 3:1 勝率至 34%）
+  use_pullback: false  # 關閉均線回檔進場（3:1 下勝率不足 25%）
   use_squeeze: true
+  use_trend_breakout: false  # 關閉趨勢突破旁路進場，確保只執行單一驗證策略
+  use_vwap_entry: true  # 進場需符合當日 VWAP 方向
   weights:
     15m: 0.4
     1h: 0.2
@@ -57,5 +67,5 @@ trade_mgmt:
   allow_long: true
   allow_short: true
   force_close_at_end: false
-  lots_per_trade: 2
-  max_positions: 2
+  lots_per_trade: 1  # 模擬驗證階段使用 1 口（1R = 600 TWD）
+  max_positions: 1

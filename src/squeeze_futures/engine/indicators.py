@@ -1,9 +1,15 @@
+import os
 import pandas as pd
 import numpy as np
 
-try:
-    import pandas_ta as ta  # noqa: F401
-except Exception:
+# 預設改用純 Pandas 實作的 Squeeze 計算，避免 pandas_ta 在 macOS 上觸發 Accelerate/LAPACK SIGABRT 崩潰；
+# 若需強制啟用 pandas_ta，可設定環境變數 USE_PANDAS_TA=1
+if os.getenv("USE_PANDAS_TA", "0") == "1":
+    try:
+        import pandas_ta as ta  # noqa: F401
+    except Exception:
+        ta = None
+else:
     ta = None
 
 

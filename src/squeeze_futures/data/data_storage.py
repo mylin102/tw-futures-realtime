@@ -11,6 +11,8 @@ from pathlib import Path
 import json
 import pytz
 
+from squeeze_futures.utils.date_utils import get_session_date_str  # 依台期所交易日切檔（夜盤歸屬次一交易日）
+
 
 class DataStorage:
     """即時數據儲存管理器"""
@@ -29,15 +31,40 @@ class DataStorage:
         self.trade_dir.mkdir(parents=True, exist_ok=True)
         self.backtest_dir.mkdir(parents=True, exist_ok=True)
         
-        # 當前數據文件
-        self.date_str = datetime.now().strftime("%Y%m%d")
+        # 當前數據文件（使用台期所交易日 YYYYMMDD，夜盤跨午夜不會被拆成兩天）
+        self.date_str = get_session_date_str()
         self.market_file = self.market_dir / f"{ticker}_{self.date_str}_indicators.csv"
         self.trade_file = self.trade_dir / f"{ticker}_{self.date_str}_trades.json"
         
-        # 初始化交易記錄
+        # 初始化交易記錄（若已有當日紀錄則載入保留）
         self.trades = []
-        if not self.trade_file.exists():
+        if self.trade_file.exists():
+            try:
+                with open(self.trade_file, 'r', encoding='utf-8') as f:
+                    loaded = json.load(f)
+                    if isinstance(loaded, list):
+                        self.trades = loaded
+            except Exception:
+                self.trades = []
+        else:
             self._save_trades()
+
+    def _sync_trading_day(self, ts: datetime | None = None):
+        """若進入新的台期所交易日（例如 15:00 夜盤開盤），自動切換對應的輸出檔案"""
+        new_date = get_session_date_str(ts)
+        if new_date != self.date_str:
+            self.date_str = new_date
+            self.market_file = self.market_dir / f"{self.ticker}_{self.date_str}_indicators.csv"
+            self.trade_file = self.trade_dir / f"{self.ticker}_{self.date_str}_trades.json"
+            self.trades = []
+            if self.trade_file.exists():
+                try:
+                    with open(self.trade_file, 'r', encoding='utf-8') as f:
+                        loaded = json.load(f)
+                        if isinstance(loaded, list):
+                            self.trades = loaded
+                except Exception:
+                    self.trades = []
     
     def save_kbar(self, timestamp: datetime, data: dict):
         """
@@ -87,6 +114,10 @@ class DataStorage:
         Args:
             trade: 交易字典 (type, timestamp, price, lots, pnl, reason, ...)
         """
+        # 確保寫入所屬台期所交易日的檔案（夜盤 15:00 起歸屬次一交易日）
+        raw_ts = trade.get('timestamp') if isinstance(trade.get('timestamp'), datetime) else None
+        self._sync_trading_day(raw_ts)
+
         # 轉換時間為台北時間
         if 'timestamp' in trade and isinstance(trade['timestamp'], datetime):
             ts = trade['timestamp']

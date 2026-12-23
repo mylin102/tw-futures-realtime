@@ -1,5 +1,7 @@
 import os
 import logging
+import threading
+import time
 import pandas as pd
 from dotenv import load_dotenv
 from datetime import datetime, timedelta
@@ -30,6 +32,10 @@ class ShioajiClient:
         self._tick_callbacks = {}  # 儲存 tick 回呼函數
         self._kbar_callbacks = {}  # 儲存 K 棒回呼函數
         self._latest_kbars: Dict[str, deque] = {}  # 儲存最新 K 棒數據
+        self._latest_bbo: Dict[str, Any] = {}  # 儲存各合約最新即時 BidAskFOPv1 五檔報價（BBOQuote）
+        self._bidask_contracts: Dict[str, Any] = {}  # 記錄已訂閱 BidAsk 的合約，供重連後自動重訂
+        self.connection_dropped: bool = False  # 由 Shioaji event_callback 或斷線偵測標記
+        self._reconnect_lock = threading.Lock()  # 防止並發重複重連
         if sj is None: return
         self.api = sj.Shioaji()
 
@@ -72,6 +78,158 @@ class ShioajiClient:
         except Exception as e:
             logger.error(f"Subscribe failed: {e}")
             return False
+
+    def subscribe_bidask(self, contract) -> bool:
+        """
+        訂閱期貨五檔即時報價（BidAskFOPv1），供模擬下單取得真實 bid/ask 價差。
+        """
+        if not self.is_logged_in or contract is None or sj is None:
+            return False
+        try:
+            from squeeze_futures.engine.bbo_execution import extract_bbo
+
+            def _on_bidask(_exchange, bidask):
+                code = getattr(bidask, "code", None) or getattr(contract, "code", "")
+                quote = extract_bbo(bidask, now=datetime.now())
+                if quote.is_valid:
+                    self._latest_bbo[code] = quote
+
+            self.api.quote.set_on_bidask_fop_v1_callback(_on_bidask)
+            self.api.quote.subscribe(
+                contract,
+                quote_type=sj.constant.QuoteType.BidAsk,
+                version=sj.constant.QuoteVersion.v1,
+            )
+            code = getattr(contract, "code", "")
+            if code:
+                self._bidask_contracts[code] = contract
+            return True
+        except Exception as e:
+            logger.error(f"Subscribe BidAsk failed: {e}")
+            return False
+
+    def setup_event_callback(self) -> bool:
+        """
+        監聽 Shioaji Solace 連線事件（參考 tw-trading-unified 的 _setup_event_callback）：
+        - event_code 1 / 12：連線中斷 / 開始重連 → 標記 connection_dropped = True
+        - event_code 13：底層重連成功 → 恢復狀態並自動重訂 BidAsk 五檔
+        - event_code 20：GD flow 失效 → 強制重訂 BidAsk 五檔
+        """
+        if self.api is None:
+            return False
+        try:
+            def _on_event(resp_code, event_code, info, event):
+                self._handle_quote_event(resp_code, event_code, info, event)
+
+            self.api.quote.set_event_callback(_on_event)
+            return True
+        except Exception as e:
+            logger.error(f"Setup event callback failed: {e}")
+            return False
+
+    def _handle_quote_event(self, resp_code, event_code, info, event) -> None:
+        """處理 Shioaji 連線事件（拆出純方法以便單元測試）"""
+        if event_code in (1, 12):
+            logger.warning(f"Shioaji session dropped (event_code={event_code}): {event} | {info}")
+            self.connection_dropped = True
+        elif event_code == 13:
+            logger.info(f"Shioaji session reconnected (event_code=13): {event}")
+            self.connection_dropped = False
+            for con in list(self._bidask_contracts.values()):
+                self.subscribe_bidask(con)
+        elif event_code == 20:
+            logger.warning(f"Shioaji GD flow error (event_code=20), resubscribing BidAsk...")
+            for con in list(self._bidask_contracts.values()):
+                self.subscribe_bidask(con)
+
+    def reconnect(
+        self,
+        ticker: str = "TMF",
+        *,
+        resubscribe_bidask: bool = True,
+        max_attempts: int = 3,
+        backoff_seconds: tuple = (5, 15, 30),
+        api_factory: Optional[Callable] = None,
+        sleep_fn: Callable = time.sleep,
+    ):
+        """
+        重建全新 Shioaji() 實例並重新登入與恢復訂閱（參考 tw-trading-unified SessionReconnectController）。
+        回傳重連後的近月合約物件；若重試皆失敗回傳 None。
+        """
+        if not self._reconnect_lock.acquire(blocking=False):
+            return None
+        try:
+            factory = api_factory or (sj.Shioaji if sj is not None else None)
+            if factory is None:
+                return None
+
+            for attempt in range(1, max_attempts + 1):
+                logger.warning(f"Shioaji reconnect attempt {attempt}/{max_attempts}...")
+                try:
+                    # 先嘗試釋放舊連線，避免累積同帳號重複連線數被券商踢掉
+                    try:
+                        if self.api is not None:
+                            self.api.logout()
+                    except Exception:
+                        pass
+
+                    self.is_logged_in = False
+                    self._latest_bbo.clear()
+                    self.api = factory()
+
+                    if not self.login(retries=1, retry_delay=1):
+                        raise RuntimeError("login returned False")
+
+                    self.setup_event_callback()
+                    contract = self.get_futures_contract(ticker)
+                    if contract is None:
+                        raise RuntimeError(f"contract unavailable for {ticker}")
+
+                    if resubscribe_bidask:
+                        self.subscribe_bidask(contract)
+
+                    self.connection_dropped = False
+                    logger.info(f"Shioaji reconnect succeeded on attempt {attempt} ({getattr(contract, 'code', ticker)})")
+                    return contract
+                except Exception as exc:
+                    logger.error(f"Shioaji reconnect attempt {attempt}/{max_attempts} failed: {exc}")
+                    if attempt < max_attempts and backoff_seconds:
+                        idx = min(attempt - 1, len(backoff_seconds) - 1)
+                        sleep_fn(backoff_seconds[idx])
+
+            self.connection_dropped = True
+            return None
+        finally:
+            self._reconnect_lock.release()
+
+    def get_bbo_quote(self, contract, max_age_secs: float = 15.0):
+        """
+        取得最新真實 BBO 報價（BBOQuote）：
+        1. 優先使用即時訂閱快取的 BidAskFOPv1（須在 max_age_secs 內）。
+        2. 若快取不存在或已過期，主動向 Shioaji 呼叫 snapshots([contract]) 補抓買一/賣一。
+        """
+        from squeeze_futures.engine.bbo_execution import BBOQuote, extract_bbo
+
+        now = datetime.now()
+        code = getattr(contract, "code", None) if contract is not None else None
+        cached = self._latest_bbo.get(code) if code else None
+        if cached is not None and cached.is_fresh(now, max_age_secs):
+            return cached
+
+        if not self.is_logged_in or contract is None or self.api is None:
+            return BBOQuote(None, None, "DATA_QUALITY_BLOCKED", now)
+
+        try:
+            snaps = self.api.snapshots([contract])
+            if snaps:
+                quote = extract_bbo(snaps[0], now=datetime.now())
+                if quote.is_valid and code:
+                    self._latest_bbo[code] = quote
+                return quote
+        except Exception as e:
+            logger.error(f"Fetch BBO snapshot failed: {e}")
+
+        return BBOQuote(None, None, "DATA_QUALITY_BLOCKED", now)
 
     def unsubscribe_market_data(self, contract):
         """取消訂閱市場數據"""
