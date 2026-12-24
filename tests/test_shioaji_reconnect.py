@@ -1,10 +1,11 @@
 """
 Shioaji 連線事件監聽（event_callback）與斷線自動重連（reconnect）單元測試
 """
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from squeeze_futures.data.shioaji_client import ShioajiClient
+from squeeze_futures.data.shioaji_client import ShioajiClient, is_contract_expired
 
 
 def test_quote_event_marks_dropped_and_resubscribes_on_recovery():
@@ -67,3 +68,37 @@ def test_reconnect_rebuilds_api_instance_and_restores_bidask():
     old_api.logout.assert_called()
     client.setup_event_callback.assert_called_once()
     client.subscribe_bidask.assert_called_once_with(new_contract)
+
+
+def test_settlement_rollover_switches_contract_at_1330():
+    # 驗證結算日 13:29 仍選當月 TMFA7，13:30 自動換月切到次月 TMFB7
+    assert is_contract_expired("2027/01/20", now=datetime(2027, 1, 20, 13, 29)) is False
+    assert is_contract_expired("2027/01/20", now=datetime(2027, 1, 20, 13, 30)) is True
+
+    client = ShioajiClient.__new__(ShioajiClient)
+    client.is_logged_in = True
+    c_jan = SimpleNamespace(code="TMFA7", delivery_month="202701", delivery_date="2027/01/20")
+    c_feb = SimpleNamespace(code="TMFB7", delivery_month="202702", delivery_date="2027/02/17")
+    client.api = SimpleNamespace(Contracts=SimpleNamespace(Futures=SimpleNamespace(TMF=[c_feb, c_jan])))
+
+    before = client.get_futures_contract("TMF", now=datetime(2027, 1, 20, 13, 29))
+    after = client.get_futures_contract("TMF", now=datetime(2027, 1, 20, 13, 30))
+    assert before.code == "TMFA7"
+    assert after.code == "TMFB7"
+
+
+def test_reconnect_aborts_when_daily_quota_is_low():
+    # 驗證剩餘流量低於 25MB 時，reconnect() 直接中止避免反覆 fetch_contract 燒光配額
+    import threading
+
+    client = ShioajiClient.__new__(ShioajiClient)
+    client.api = MagicMock()
+    client.api.usage.return_value = SimpleNamespace(remaining_bytes=10 * 1024 * 1024)  # 僅剩 10MB
+    client.is_logged_in = True
+    client.connection_dropped = True
+    client._reconnect_lock = threading.Lock()
+
+    factory = MagicMock()
+    res = client.reconnect("TMF", min_remaining_mb=25.0, api_factory=factory)
+    assert res is None
+    factory.assert_not_called()

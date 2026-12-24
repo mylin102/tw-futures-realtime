@@ -641,9 +641,26 @@ def run_simulation(ticker="TMF"):
 
             session_was_open = True
 
-            # 跨盤換交易日（例如 15:00 夜盤開盤）時，自動輪替 RawKbarWriter 至新交易日檔案
+            # 跨盤換交易日（例如 15:00 夜盤開盤）或結算日 13:30 換月時，自動輪替合約、五檔訂閱與 RawKbarWriter
             active_trading_day = get_session_date_str()
-            if active_trading_day != current_trading_day:
+            resolved_contract = shioaji.get_futures_contract(ticker) if shioaji.is_logged_in else contract
+            old_code = getattr(contract, "code", ticker) if contract is not None else ticker
+            new_code = getattr(resolved_contract, "code", old_code) if resolved_contract is not None else old_code
+            contract_rolled = (resolved_contract is not None and new_code != old_code)
+
+            if contract_rolled:
+                console.print(f"[bold yellow]🔄 Contract rollover detected: {old_code} → {new_code}[/bold yellow]")
+                if USE_BBO_SIM and contract is not None:
+                    shioaji.unsubscribe_bidask(contract)
+                contract = resolved_contract
+                # 清空舊合約 1m 快取，讓下一輪立即以新合約暖機
+                shioaji._kbar_1m_cache.pop(ticker, None)
+                shioaji._last_kbars_fetch_at.pop(ticker, None)
+                if USE_BBO_SIM:
+                    shioaji.subscribe_bidask(contract)
+                console.print(f"[bold green]✅ Switched to {new_code} and re-subscribed BidAsk[/bold green]")
+
+            if active_trading_day != current_trading_day or contract_rolled:
                 kbar_writer.close()
                 current_trading_day = active_trading_day
                 contract_code = getattr(contract, "code", ticker) if contract is not None else ticker

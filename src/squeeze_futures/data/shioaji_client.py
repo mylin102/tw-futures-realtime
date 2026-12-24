@@ -4,9 +4,35 @@ import threading
 import time
 import pandas as pd
 from dotenv import load_dotenv
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, time as dt_time
 from typing import Callable, Optional, Dict, Any
 from collections import deque
+
+
+def is_contract_expired(delivery_date: Any, now: Optional[datetime] = None) -> bool:
+    """
+    判定台期所期貨合約是否已到期結算（參考 tw-trading-unified _is_contract_expired）：
+    - 若今天 > 到期日 → 已到期
+    - 若今天 == 到期日且時間 >= 13:30（台指期結算時間）→ 已到期
+    """
+    if not delivery_date:
+        return False
+    check_now = now or datetime.now()
+    raw = str(delivery_date).strip()
+    parsed_date = None
+    for fmt in ("%Y/%m/%d", "%Y-%m-%d", "%Y%m%d"):
+        try:
+            parsed_date = datetime.strptime(raw, fmt).date()
+            break
+        except ValueError:
+            continue
+    if parsed_date is None:
+        return False
+    if check_now.date() > parsed_date:
+        return True
+    if check_now.date() == parsed_date and check_now.time() >= dt_time(13, 30):
+        return True
+    return False
 
 try:
     import shioaji as sj
@@ -110,6 +136,38 @@ class ShioajiClient:
             logger.error(f"Subscribe BidAsk failed: {e}")
             return False
 
+    def unsubscribe_bidask(self, contract) -> bool:
+        """退訂舊合約的 BidAsk 五檔報價（結算日換月切換時使用）"""
+        if not self.is_logged_in or contract is None or sj is None:
+            return False
+        try:
+            self.api.quote.unsubscribe(
+                contract,
+                quote_type=sj.constant.QuoteType.BidAsk,
+                version=sj.constant.QuoteVersion.v1,
+            )
+            code = getattr(contract, "code", "")
+            if code:
+                self._bidask_contracts.pop(code, None)
+                self._latest_bbo.pop(code, None)
+            return True
+        except Exception as e:
+            logger.error(f"Unsubscribe BidAsk failed: {e}")
+            return False
+
+    def get_remaining_quota_mb(self) -> Optional[float]:
+        """查詢 Shioaji 當日剩餘流量配額（MB）；無法查詢時回傳 None"""
+        if not self.is_logged_in or self.api is None:
+            return None
+        try:
+            usage = self.api.usage()
+            rem = getattr(usage, "remaining_bytes", None)
+            if isinstance(rem, (int, float)):
+                return float(rem) / (1024 * 1024)
+        except Exception:
+            pass
+        return None
+
     def setup_event_callback(self) -> bool:
         """
         監聽 Shioaji Solace 連線事件（參考 tw-trading-unified 的 _setup_event_callback）：
@@ -151,16 +209,27 @@ class ShioajiClient:
         resubscribe_bidask: bool = True,
         max_attempts: int = 3,
         backoff_seconds: tuple = (5, 15, 30),
+        min_remaining_mb: float = 25.0,
         api_factory: Optional[Callable] = None,
         sleep_fn: Callable = time.sleep,
     ):
         """
         重建全新 Shioaji() 實例並重新登入與恢復訂閱（參考 tw-trading-unified SessionReconnectController）。
-        回傳重連後的近月合約物件；若重試皆失敗回傳 None。
+        內建每日流量配額防呆：若剩餘配額低於 min_remaining_mb（預設 25 MB），停止重連避免 fetch_contract 燒光配額。
+        回傳重連後的近月合約物件；若重試皆失敗或配額不足回傳 None。
         """
         if not self._reconnect_lock.acquire(blocking=False):
             return None
         try:
+            # 流量配額防呆：避免已接近 500MB 上限時仍反覆 login(fetch_contract=True) 耗盡剩餘流量
+            rem_mb = self.get_remaining_quota_mb()
+            if rem_mb is not None and rem_mb < min_remaining_mb:
+                logger.error(
+                    f"Shioaji reconnect aborted by quota guard: remaining={rem_mb:.1f} MB < {min_remaining_mb:.1f} MB"
+                )
+                self.connection_dropped = True
+                return None
+
             factory = api_factory or (sj.Shioaji if sj is not None else None)
             if factory is None:
                 return None
@@ -397,14 +466,23 @@ class ShioajiClient:
             logger.error(f"Failed to fetch margin: {e}")
             return 0
 
-    def get_futures_contract(self, ticker: str):
+    def get_futures_contract(self, ticker: str, now: Optional[datetime] = None):
+        """
+        解析目前有效的近月期貨合約（結算日 13:30 後自動排除已到期合約並切換至次月）。
+        """
         if not self.is_logged_in: return None
         try:
             if ticker == 'TXFR1': return self.api.Contracts.Futures.TXF.TXFR1
             if ticker == 'MXFR1': return self.api.Contracts.Futures.MXF.MXFR1
             if ticker == 'TMF':
-                contracts = [c for c in self.api.Contracts.Futures.TMF if c.delivery_month]
-                return sorted(contracts, key=lambda x: x.delivery_month)[0]
+                all_tmf = [c for c in self.api.Contracts.Futures.TMF if getattr(c, "delivery_month", None)]
+                # 排除已到期（含結算日 >= 13:30）的合約，確保 13:30 後自動換月
+                valid = [c for c in all_tmf if not is_contract_expired(getattr(c, "delivery_date", None), now=now)]
+                pool = valid if valid else all_tmf
+                return sorted(
+                    pool,
+                    key=lambda x: (str(getattr(x, "delivery_date", "") or ""), str(getattr(x, "delivery_month", "") or "")),
+                )[0]
             return None
         except Exception: return None
 
