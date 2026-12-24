@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.daily_simulation import check_take_profit, evaluate_entry_signal
+from scripts.daily_simulation import check_take_profit, drop_unclosed_bars, evaluate_entry_signal
 
 
 def _make_bar_df(
@@ -130,3 +130,19 @@ def test_rr3_short_entry_and_take_profit_check():
     assert check_take_profit(-1, 32800, 32620, 180) is True
     assert check_take_profit(-1, 32800, 32621, 180) is False
     assert check_take_profit(1, 33000, 33500, 0) is False
+
+
+def test_drop_unclosed_bars_excludes_forming_bar():
+    # 驗證 resample(label="right") 產生的未收盤 K 棒與 5 秒定稿緩衝（17:35:02 仍排除，17:35:05 後才放行）
+    idx = pd.DatetimeIndex(["2026-12-23 17:25:00", "2026-12-23 17:30:00", "2026-12-23 17:35:00"])
+    df = pd.DataFrame({"Close": [37698.0, 37693.0, 37568.0]}, index=idx)
+
+    closed_mid = drop_unclosed_bars(df, now=pd.Timestamp("2026-12-23 17:31:30"))
+    assert list(closed_mid.index) == [pd.Timestamp("2026-12-23 17:25:00"), pd.Timestamp("2026-12-23 17:30:00")]
+
+    # 剛過 17:35:02（在 5 秒緩衝內）仍不放行，防止時鐘偏差或最後一分鐘未定稿
+    closed_too_early = drop_unclosed_bars(df, now=pd.Timestamp("2026-12-23 17:35:02"))
+    assert len(closed_too_early) == 2
+
+    closed_settled = drop_unclosed_bars(df, now=pd.Timestamp("2026-12-23 17:35:05"))
+    assert len(closed_settled) == 3

@@ -47,6 +47,23 @@ def check_trend_breakout_signal(df_5m: pd.DataFrame, df_15m: pd.DataFrame) -> di
     
     return result
 
+def drop_unclosed_bars(df: pd.DataFrame, now: datetime | None = None, settle_buffer_secs: float = 5.0) -> pd.DataFrame:
+    """
+    過濾尚未收盤完成的 K 棒（避免拿盤中跳動的下影線/上影線提前觸發假訊號）。
+    shioaji_client 使用 resample(rule, label="right", closed="left")，
+    每根 K 棒的 index 即為收盤時間（例如 17:30~17:35 的棒子標記為 17:35:00）；
+    加上 settle_buffer_secs（預設 5 秒）緩衝以防本機時鐘誤差或最後一分鐘尚未定稿。
+    """
+    if df is None or df.empty:
+        return df
+    cutoff = pd.Timestamp(now or datetime.now()) - pd.Timedelta(seconds=settle_buffer_secs)
+    if df.index.tz is not None and cutoff.tz is None:
+        cutoff = cutoff.tz_localize(df.index.tz)
+    elif df.index.tz is None and cutoff.tz is not None:
+        cutoff = cutoff.tz_localize(None)
+    return df[df.index <= cutoff]
+
+
 def check_take_profit(position: int, entry_price: float, market_price: float, take_profit_pts: float) -> bool:
     """
     檢查是否觸發固定停利（3:1 盈虧比模式使用）。
@@ -707,7 +724,11 @@ def run_simulation(ticker="TMF"):
                         except Exception:
                             pass
                 if not df.empty:
-                    processed_data[tf] = calculate_futures_squeeze(df, bb_length=STRATEGY["length"], **PB_ARGS)
+                    # 盤中一律只使用已收盤完成的 K 棒計算指標與進場訊號（100% 對齊回測，避免未收盤插針誤觸進場）
+                    if not is_weekend_test:
+                        df = drop_unclosed_bars(df)
+                    if not df.empty:
+                        processed_data[tf] = calculate_futures_squeeze(df, bb_length=STRATEGY["length"], **PB_ARGS)
 
             # 盤中連續 2 次抓不到即時 5m K 棒時，標記斷線以於下一輪觸發自動重連
             if not is_weekend_test:
@@ -735,8 +756,9 @@ def run_simulation(ticker="TMF"):
             # 取得即時真實 Bid/Ask 五檔報價（PAPER 模式下以真實盤口價模擬成交，而非理想收盤價）
             bbo_quote = shioaji.get_bbo_quote(contract, max_age_secs=bbo_sim.max_quote_age_secs) if (USE_BBO_SIM and not live_ready) else None
 
-            # --- 🚀 紀錄數據（含 1h EMA60 與即時 BBO 盤口，供 Dashboard 顯示） ---
-            if last_processed_bar != timestamp:
+            # --- 🚀 紀錄數據（含 15m/1h EMA60 與即時 BBO 盤口，供 Dashboard 顯示） ---
+            is_new_closed_bar = (last_processed_bar != timestamp)
+            if is_new_closed_bar:
                 regime_desc = "NORMAL"
                 if last_5m['opening_bullish']: regime_desc = "STRONG"
                 elif last_5m['opening_bearish']: regime_desc = "WEAK"
@@ -812,8 +834,8 @@ def run_simulation(ticker="TMF"):
                     console.print(f"[bold yellow][{timestamp}] {stop_msg}[/bold yellow]")
                     has_tp1_hit = False
 
-            # --- 3. 進場邏輯（使用統一的 evaluate_entry_signal，並避免同根 K 棒重複進場） ---
-            if trader.position == 0 and last_entry_bar != timestamp:
+            # --- 3. 進場邏輯（僅在新收盤的完整 5m K 棒評估一次，不於同一根舊棒重複追單） ---
+            if trader.position == 0 and is_new_closed_bar and last_entry_bar != timestamp:
                 has_tp1_hit = False
                 
                 # 計算停損點數
