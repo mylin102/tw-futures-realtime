@@ -234,13 +234,102 @@ def check_funds_for_live(shioaji, lots, min_margin_per_lot=25000):
         return False
     return True
 
-def get_market_status():
-    now = datetime.now()
+def get_market_status(now: datetime | None = None):
+    """判定台期所日盤（08:45~13:45）與夜盤（15:00~次日 05:00）開市狀態"""
+    now = now or datetime.now()
     weekday, current_time = now.weekday(), now.hour * 100 + now.minute
     is_day = (0 <= weekday <= 4) and (845 <= current_time < 1345)
     is_night = ((0 <= weekday <= 4) and (current_time >= 1500)) or ((1 <= weekday <= 5) and (current_time < 500))
     is_near_close = (is_day and current_time >= 1340) or (is_night and current_time >= 455)
     return {"open": is_day or is_night, "near_close": is_near_close}
+
+
+def is_preopen_window(now: datetime | None = None, preopen_mins: int = 3) -> bool:
+    """
+    判定是否位於開盤前準備視窗（預設提前 3 分鐘：日盤 08:42~08:44、夜盤 14:57~14:59）。
+    於此時段提前登入 Shioaji、下載合約與暖機 K 棒，確保開盤準時無缺口且休市期間不佔線。
+    """
+    now = now or datetime.now()
+    wd = now.weekday()
+    if wd > 4:
+        return False
+    cur_mins = now.hour * 60 + now.minute
+    day_open = 8 * 60 + 45
+    night_open = 15 * 60
+    return (day_open - preopen_mins <= cur_mins < day_open) or (night_open - preopen_mins <= cur_mins < night_open)
+
+
+def should_hold_session(now: datetime | None = None, preopen_mins: int = 3) -> bool:
+    """僅在開盤中或開盤前準備視窗持有 Shioaji 連線，休市期間不佔線"""
+    now = now or datetime.now()
+    return get_market_status(now)["open"] or is_preopen_window(now, preopen_mins=preopen_mins)
+
+
+def disconnect_for_off_hours(shioaji, contract, kbar_writer, trader) -> bool:
+    """
+    休市安全登出：
+    1. 嚴格檢查 trader.position == 0，絕不在持倉中直接登出。
+    2. 關閉 RawKbarWriter。
+    3. 取消所有訂閱並呼叫 shioaji.logout() 徹底釋放連線。
+    """
+    if trader is not None and getattr(trader, "position", 0) != 0:
+        console.print("[bold red]⚠️ Refusing to logout while position is still open![/bold red]")
+        return False
+
+    if kbar_writer is not None:
+        try:
+            kbar_writer.close()
+        except Exception:
+            pass
+
+    if shioaji is not None and getattr(shioaji, "is_logged_in", False):
+        if contract is not None and hasattr(shioaji, "unsubscribe_bidask"):
+            shioaji.unsubscribe_bidask(contract)
+        shioaji.logout()
+        console.print(f"[dim][{datetime.now().strftime('%H:%M:%S')}] 🔌 Unsubscribed all & logged out Shioaji for off-hours[/dim]")
+    return True
+
+
+def connect_for_session(
+    shioaji,
+    ticker: str,
+    *,
+    use_bbo_sim: bool = True,
+    backoff_seconds: tuple = (15, 30, 60, 120),
+    sleep_fn=time.sleep,
+):
+    """
+    開盤前 / 開盤中建立 Shioaji 連線、註冊事件監聽、解析合約並訂閱 BidAsk。
+    若登入失敗（如 451 Too Many Connections）以漸進退避重試，不讓程序崩潰觸發 PM2 無限重啟。
+    """
+    import shioaji as sj_mod
+
+    for attempt, delay in enumerate(backoff_seconds, start=1):
+        try:
+            # 若先前的 session 已登出，重建乾淨 Shioaji 實例再登入
+            if not shioaji.is_logged_in:
+                if shioaji.api is not None:
+                    try:
+                        shioaji.api.logout()
+                    except Exception:
+                        pass
+                shioaji.api = sj_mod.Shioaji()
+                if not shioaji.login(retries=1, retry_delay=delay, sleep_fn=sleep_fn):
+                    raise RuntimeError("Shioaji login returned False")
+
+            shioaji.setup_event_callback()
+            contract = shioaji.get_futures_contract(ticker)
+            if contract is None:
+                raise RuntimeError(f"Contract unavailable for {ticker}")
+
+            if use_bbo_sim:
+                shioaji.subscribe_bidask(contract)
+            return contract
+        except Exception as e:
+            console.print(f"[yellow]⚠️ Session connect attempt {attempt}/{len(backoff_seconds)} failed ({e}); backing off {delay}s...[/yellow]")
+            sleep_fn(delay)
+
+    return None
 
 def run_simulation(ticker="TMF"):
     cfg = load_config()
@@ -290,36 +379,29 @@ def run_simulation(ticker="TMF"):
     )
 
     shioaji = ShioajiClient()
-    shioaji.login()
-    if shioaji.is_logged_in:
-        # 註冊 Shioaji 連線事件監聽（斷線標記 / 重連自動重訂五檔）
-        shioaji.setup_event_callback()
-    contract = shioaji.get_futures_contract(ticker)
-    if USE_BBO_SIM and shioaji.is_logged_in and contract is not None:
-        if shioaji.subscribe_bidask(contract):
-            console.print(f"[green]✓ Subscribed BidAsk (BBO) for {contract.code} (max_spread={bbo_sim.max_spread_pts} pts)[/green]")
-    live_ready = LIVE_TRADING and shioaji.is_logged_in and contract is not None
+    contract = None
+    live_ready = False
     consecutive_empty_polls = 0  # 追蹤盤中連續抓不到即時 K 棒次數，達 2 次觸發自動重連
-    if LIVE_TRADING and not live_ready:
-        console.print("[bold yellow]LIVE requested, but broker session/contract is unavailable. Falling back to PAPER.[/bold yellow]")
+    wait_for_open = os.getenv("WAIT_FOR_MARKET_OPEN", "0") == "1"  # PM2 常駐模式：休市時登出等待下一盤開盤
+    is_weekend_test_init = os.getenv("WEEKEND_TEST") == "1"
 
-    console.print(f"🚀 Squeeze Trader Started - Mode: {'LIVE' if live_ready else 'PAPER'}")
-    
-    # 初始化盤中原始 K 棒 append-only 寫入器（依合約與台期所交易日切檔）
-    contract_code = getattr(contract, "code", ticker) if contract is not None else ticker
-    current_trading_day = get_session_date_str()
-    kbar_writer = RawKbarWriter(contract_code, current_trading_day)
+    kbar_writer = None
+    current_trading_day = None
     latest_live_5m = pd.DataFrame()  # 暫存最新即時 5m K 棒，供收盤合併回測主檔
     master_kbars_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "taifex_raw", "tmf_full_2026.csv")
 
-    # ── 啟動時即時抓取並存檔 kbars ──────────────────────────────────────────
+    # ── 啟動／開盤前抓取並存檔 kbars（只寫入已收盤完整 K 棒） ────────────────
     def _snapshot_kbars(tf: str = "5m"):
-        """抓取當前 kbars 並存為 CSV 供回測使用（只存 TMF 期貨資料）"""
-        df = shioaji.get_kline(ticker, interval=tf)
+        """抓取當前已收盤 kbars 並存為 CSV 供回測使用（只存 TMF 期貨資料）"""
+        if not shioaji.is_logged_in:
+            return
+        klines = shioaji.get_multi_tf_klines(ticker, intervals=(tf,), force_refresh=True, closed_only=True)
+        df = klines.get(tf, pd.DataFrame())
         if df.empty or df["Close"].median() < 20000:
             # Shioaji 未取得資料或非期貨價格，跳過存檔
             return
-        kbar_writer.write_dataframe(df)  # 同步寫入 logs/raw_kbars/
+        if kbar_writer is not None:
+            kbar_writer.write_dataframe(df)  # 同步寫入 logs/raw_kbars/
         out_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "taifex_raw")
         os.makedirs(out_dir, exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -327,7 +409,47 @@ def run_simulation(ticker="TMF"):
         df.to_csv(path)
         console.print(f"[dim]📦 kbars snapshot saved: {path} ({len(df)} bars, Close {df['Close'].min():.0f}~{df['Close'].max():.0f})[/dim]")
 
-    _snapshot_kbars("5m")
+    def _ensure_session_ready():
+        """確保 Shioaji 已登入、合約已訂閱、K 棒寫入器已就緒且完成暖機快照"""
+        nonlocal contract, live_ready, kbar_writer, current_trading_day, consecutive_empty_polls
+        if not shioaji.is_logged_in or contract is None:
+            new_con = connect_for_session(shioaji, ticker, use_bbo_sim=USE_BBO_SIM)
+            if new_con is None:
+                return False
+            contract = new_con
+            live_ready = LIVE_TRADING and shioaji.is_logged_in and contract is not None
+            consecutive_empty_polls = 0
+            if USE_BBO_SIM:
+                console.print(f"[green]✓ Subscribed BidAsk (BBO) for {contract.code} (max_spread={bbo_sim.max_spread_pts} pts)[/green]")
+            if LIVE_TRADING and not live_ready:
+                console.print("[bold yellow]LIVE requested, but broker session/contract is unavailable. Falling back to PAPER.[/bold yellow]")
+
+        active_day = get_session_date_str()
+        con_code = getattr(contract, "code", ticker) if contract is not None else ticker
+        if kbar_writer is None or current_trading_day != active_day:
+            if kbar_writer is not None:
+                kbar_writer.close()
+            current_trading_day = active_day
+            kbar_writer = RawKbarWriter(con_code, current_trading_day)
+            _snapshot_kbars("5m")
+        return True
+
+    # 僅在開盤中、開盤前準備視窗，或非 WAIT_FOR_MARKET_OPEN / WEEKEND_TEST 時立即登入；休市常駐啟動不佔線
+    if is_weekend_test_init or should_hold_session() or not wait_for_open:
+        if is_weekend_test_init:
+            # WEEKEND_TEST 離線快速驗證：不阻擋 15~120s 退避
+            shioaji.login(retries=1, retry_delay=1)
+            if shioaji.is_logged_in:
+                shioaji.setup_event_callback()
+                contract = shioaji.get_futures_contract(ticker)
+            current_trading_day = get_session_date_str()
+            kbar_writer = RawKbarWriter(getattr(contract, "code", ticker), current_trading_day)
+        else:
+            _ensure_session_ready()
+    else:
+        console.print(f"[dim][{datetime.now().strftime('%H:%M:%S')}] Started during off-hours — staying logged out until pre-open (08:42 / 14:57)[/dim]")
+
+    console.print(f"🚀 Squeeze Trader Started - Mode: {'LIVE' if live_ready else 'PAPER'}")
     # ────────────────────────────────────────────────────────────────────────
     
     has_tp1_hit = False
@@ -627,39 +749,67 @@ def run_simulation(ticker="TMF"):
         console.print("[dim]✉️  Daily report sent[/dim]")
 
     try:
-        wait_for_open = os.getenv("WAIT_FOR_MARKET_OPEN", "0") == "1"  # PM2 常駐模式：休市時等待下一盤開盤而不退出
         session_was_open = False
         while True:
-            market = get_market_status()
+            now_dt = datetime.now()
+            market = get_market_status(now_dt)
             is_weekend_test = os.getenv("WEEKEND_TEST") == "1"
 
             if not market["open"] and not is_weekend_test:
+                # 1. 登出前務必先平倉（不得在持倉中直接登出）
                 if trader.position != 0:
-                    execute_trade("EXIT", trader.entry_price, datetime.now(), abs(trader.position))
+                    exit_px = trader.entry_price
+                    if USE_BBO_SIM and shioaji.is_logged_in and contract is not None:
+                        q_close = shioaji.get_bbo_quote(contract, max_age_secs=bbo_sim.max_quote_age_secs)
+                        if q_close.is_valid:
+                            exit_px = q_close.bid if trader.position > 0 else q_close.ask
+                    execute_trade("EXIT", exit_px, now_dt, abs(trader.position), exit_reason="MARKET_CLOSE")
 
+                # 2. 維持既有的收盤報告儲存與主檔合併流程
                 if session_was_open:
-                    console.print(f"\n[{datetime.now().strftime('%H:%M:%S')}] Market Closed. Saving session report...")
+                    console.print(f"\n[{now_dt.strftime('%H:%M:%S')}] Market Closed. Saving session report...")
                     if live_ready:
                         _send_daily_report(trader, ticker, live_ready)
                     else:
                         trader.save_report()
                     if not latest_live_5m.empty:
                         consolidate_kbars_to_master(latest_live_5m, master_kbars_path)
+                        latest_live_5m = pd.DataFrame()
                     session_was_open = False
 
                 if wait_for_open:
-                    # PM2 常駐待機：每 60 秒檢查一次是否開盤，開盤後自動恢復連線與交易
-                    console.print(f"[dim][{datetime.now().strftime('%H:%M:%S')}] Market closed — waiting for next session (08:45 / 15:00)...[/dim]")
+                    # 3. 開盤前 3 分鐘準備視窗（08:42~08:44 / 14:57~14:59）：提前登入、下載合約、訂閱五檔與暖機 K 棒
+                    if is_preopen_window(now_dt):
+                        if not shioaji.is_logged_in or contract is None:
+                            console.print(f"[cyan][{now_dt.strftime('%H:%M:%S')}] 🌅 Pre-open window — logging in and preparing contracts...[/cyan]")
+                            _ensure_session_ready()
+                        time.sleep(15)
+                        continue
+
+                    # 4. 休市期間：退訂所有訂閱並登出 Shioaji，不佔線，單純 sleep 等待
+                    if shioaji.is_logged_in or kbar_writer is not None:
+                        if disconnect_for_off_hours(shioaji, contract, kbar_writer, trader):
+                            contract = None
+                            kbar_writer = None
+                            live_ready = False
+                    console.print(f"[dim][{now_dt.strftime('%H:%M:%S')}] Market closed (logged out) — waiting for pre-open (08:42 / 14:57)...[/dim]")
                     time.sleep(60)
                     continue
 
-                # 單次執行模式：收盤後自動結束
-                console.print(f"\n[{datetime.now().strftime('%H:%M:%S')}] Market Closed. Shutting down...")
-                shioaji.logout()
+                # 單次執行模式：收盤後先退訂登出再結束
+                console.print(f"\n[{now_dt.strftime('%H:%M:%S')}] Market Closed. Shutting down...")
+                disconnect_for_off_hours(shioaji, contract, kbar_writer, trader)
+                kbar_writer = None
                 console.print("[green]✓ Trader shutdown complete.[/green]")
                 break  # 退出無限循環
 
             session_was_open = True
+
+            # 開盤中若尚未登入（例如剛從休市切入或開盤前退避重試中），立即以退避機制登入並恢復訂閱與寫入器
+            if not is_weekend_test and (not shioaji.is_logged_in or contract is None or kbar_writer is None):
+                if not _ensure_session_ready():
+                    time.sleep(POLL_INTERVAL)
+                    continue
 
             # 跨盤換交易日（例如 15:00 夜盤開盤）或結算日 13:30 換月時，自動輪替合約、五檔訂閱與 RawKbarWriter
             active_trading_day = get_session_date_str()
@@ -680,8 +830,9 @@ def run_simulation(ticker="TMF"):
                     shioaji.subscribe_bidask(contract)
                 console.print(f"[bold green]✅ Switched to {new_code} and re-subscribed BidAsk[/bold green]")
 
-            if active_trading_day != current_trading_day or contract_rolled:
-                kbar_writer.close()
+            if active_trading_day != current_trading_day or contract_rolled or kbar_writer is None:
+                if kbar_writer is not None:
+                    kbar_writer.close()
                 current_trading_day = active_trading_day
                 contract_code = getattr(contract, "code", ticker) if contract is not None else ticker
                 kbar_writer = RawKbarWriter(contract_code, current_trading_day)
@@ -890,11 +1041,14 @@ def run_simulation(ticker="TMF"):
     except KeyboardInterrupt: pass
     finally:
         # 結束時關閉原始 K 棒寫入器，並將本次抓到的即時 5m K 棒合併進回測主檔
-        kbar_writer.close()
+        if kbar_writer is not None:
+            kbar_writer.close()
         if not latest_live_5m.empty:
             total_rows = consolidate_kbars_to_master(latest_live_5m, master_kbars_path)
             console.print(f"[dim]💾 Consolidated live kbars → {master_kbars_path} (total {total_rows} rows)[/dim]")
-        trader.save_report(); shioaji.logout()
+        trader.save_report()
+        if shioaji.is_logged_in:
+            shioaji.logout()
 
 if __name__ == "__main__":
     run_simulation("TMF")

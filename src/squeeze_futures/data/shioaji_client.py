@@ -67,24 +67,35 @@ class ShioajiClient:
         if sj is None: return
         self.api = sj.Shioaji()
 
-    def login(self, retries: int = 3, retry_delay: int = 10):
+    def login(self, retries: int = 3, retry_delay: int = 10, sleep_fn: Callable = time.sleep):
+        """
+        登入 Shioaji API；若遇到 451 Too Many Connections 自動延長退避秒數（30/60/120s），避免無限重試撞線。
+        """
         api_key = os.getenv("SHIOAJI_API_KEY")
         secret_key = os.getenv("SHIOAJI_SECRET_KEY")
         cert_path = os.getenv("SHIOAJI_CERT_PATH")
         cert_password = os.getenv("SHIOAJI_CERT_PASSWORD")
         if not all([api_key, secret_key]): return False
+        if self.api is None and sj is not None:
+            self.api = sj.Shioaji()
         for attempt in range(1, retries + 1):
             try:
                 self.api.login(api_key=api_key, secret_key=secret_key, fetch_contract=True)
                 if cert_path and os.path.exists(cert_path):
                     self.api.activate_ca(ca_path=cert_path, ca_passwd=cert_password, person_id=api_key)
                 self.is_logged_in = True
+                self.connection_dropped = False
                 return True
             except Exception as e:
+                err_str = str(e)
+                is_451 = ("451" in err_str) or ("Too Many Connections" in err_str)
                 logger.error(f"Shioaji login failed (attempt {attempt}/{retries}): {e}")
                 if attempt < retries:
-                    import time
-                    time.sleep(retry_delay)
+                    # 451 連線數滿額時使用較長退避（30s -> 60s -> 120s），一般錯誤使用 retry_delay
+                    delay = min(30 * (2 ** (attempt - 1)), 120) if is_451 else retry_delay
+                    if is_451:
+                        logger.warning(f"451 Too Many Connections detected — backing off {delay}s before retry")
+                    sleep_fn(delay)
         return False
 
     def subscribe_market_data(self, contract, callback: Callable):
@@ -536,13 +547,24 @@ class ShioajiClient:
             return False
 
     def logout(self):
-        """登出並取消所有訂閱"""
-        # 取消所有訂閱
+        """登出並取消所有訂閱（包含 BidAsk 五檔、Tick、Kbar），徹底釋放 Shioaji session 與快取"""
+        for contract in list(self._bidask_contracts.values()):
+            self.unsubscribe_bidask(contract)
         for contract in list(self._kbar_callbacks.keys()):
             self.unsubscribe_market_data(contract)
+        for contract in list(self._tick_callbacks.keys()):
+            self.unsubscribe_market_data(contract)
+        self._bidask_contracts.clear()
         self._kbar_callbacks.clear()
         self._tick_callbacks.clear()
+        self._latest_bbo.clear()
+        self._kbar_1m_cache.clear()
+        self._last_kbars_fetch_at.clear()
         
         if self.api:
-            self.api.logout()
-            self.is_logged_in = False
+            try:
+                self.api.logout()
+            except Exception as e:
+                logger.error(f"Shioaji logout error: {e}")
+        self.is_logged_in = False
+        self.connection_dropped = False
