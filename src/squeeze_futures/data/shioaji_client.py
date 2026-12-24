@@ -321,6 +321,7 @@ class ShioajiClient:
         warmup_days: int = 25,  # Shioaji api.kbars() 限制日期區間不可超過 30 天，25 天安全且足夠 1h EMA 暖機
         incremental_days: int = 1,
         force_refresh: bool = False,
+        closed_only: bool = True,  # 依實際 1m 最新時間戳過濾未完整收盤的桶，杜絕 120s 快取尚未包含 :x4 分鐘就提前放行
     ) -> Dict[str, pd.DataFrame]:
         """
         低流量多週期 K 棒取得器（參考 tw-trading-unified IngestionService 的 120s 限流 + 增量合併）：
@@ -370,6 +371,8 @@ class ShioajiClient:
             return {}
 
         out: Dict[str, pd.DataFrame] = {}
+        # 實際 1m 資料最新時間戳：唯有 last_1m_ts >= bucket_end（代表下一個桶的 1m 已開出），該桶才 100% 完整定稿
+        last_1m_ts = cached_1m.index[-1]
         for iv in intervals:
             rule = INTERVAL_MAP.get(iv, iv)
             if rule == "1min":
@@ -381,8 +384,11 @@ class ShioajiClient:
                     "Low": "min",
                     "Close": "last",
                     "Volume": "sum",
-                })
-                out[iv] = resampled.dropna(subset=["Open", "High", "Low", "Close"])
+                }).dropna(subset=["Open", "High", "Low", "Close"])
+                if closed_only and not resampled.empty:
+                    # 過濾掉尚未收齊所有 1m 分鐘棒的最後一個桶（同時免疫 120s 快取延遲與 API 延遲）
+                    resampled = resampled[resampled.index <= last_1m_ts]
+                out[iv] = resampled
         return out
 
     def get_kline(self, ticker: str, interval: str = "5m"):

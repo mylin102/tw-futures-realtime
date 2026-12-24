@@ -60,5 +60,33 @@ def test_get_multi_tf_klines_caches_and_rate_limits():
     # 兩次呼叫 3 個週期只應打過 1 次 api.kbars()
     assert len(calls) == 1
     assert set(res1.keys()) == {"5m", "15m", "1h"}
-    assert len(res1["5m"]) == 2
-    assert len(res2["5m"]) == 2
+    # DummyAPI 有 08:45~08:50 共 6 根 1m（last_1m_ts=08:50）：
+    # 08:50 的 5m 桶（08:45~08:49）已完整保留，08:55 的未完成桶（只有 08:50）應被 closed_only 過濾掉
+    assert len(res1["5m"]) == 1
+    assert res1["5m"].index[-1] == pd.Timestamp("2026-03-27 08:50:00")
+    assert len(res2["5m"]) == 1
+
+
+def test_get_multi_tf_klines_blocks_incomplete_bucket_from_stale_cache():
+    # 模擬 120s 快取只抓到 10:03（缺少 10:04）：即使現在已過 10:05，10:05 桶因 last_1m_ts=10:03 < 10:05 必須被擋掉
+    class StaleCacheAPI:
+        def kbars(self, contract, start):
+            idx = pd.date_range("2026-12-24 09:55", "2026-12-24 10:03", freq="1min")
+            n = len(idx)
+            return {
+                "ts": idx,
+                "Open": [38000.0] * n,
+                "High": [38010.0] * n,
+                "Low": [37990.0] * n,
+                "Close": [38005.0] * n,
+                "Volume": [10] * n,
+            }
+
+    client = ShioajiClient()
+    client.api = StaleCacheAPI()
+    client.is_logged_in = True
+    client.get_futures_contract = lambda ticker: object()
+
+    res = client.get_multi_tf_klines("TMF", intervals=("5m",), closed_only=True)
+    # 10:00 桶（09:55~09:59）已收齊（last_1m_ts=10:03 >= 10:00），但 10:05 桶缺 10:04 應被排除
+    assert list(res["5m"].index) == [pd.Timestamp("2026-12-24 10:00:00")]
