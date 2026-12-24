@@ -34,6 +34,8 @@ class ShioajiClient:
         self._latest_kbars: Dict[str, deque] = {}  # 儲存最新 K 棒數據
         self._latest_bbo: Dict[str, Any] = {}  # 儲存各合約最新即時 BidAskFOPv1 五檔報價（BBOQuote）
         self._bidask_contracts: Dict[str, Any] = {}  # 記錄已訂閱 BidAsk 的合約，供重連後自動重訂
+        self._kbar_1m_cache: Dict[str, pd.DataFrame] = {}  # 1m 原始 K 棒記憶體快取（避免每輪重拉 30 天吃爆 500MB 流量）
+        self._last_kbars_fetch_at: Dict[str, float] = {}  # 各商品上次呼叫 api.kbars() 的時間戳（120 秒限流）
         self.connection_dropped: bool = False  # 由 Shioaji event_callback 或斷線偵測標記
         self._reconnect_lock = threading.Lock()  # 防止並發重複重連
         if sj is None: return
@@ -240,6 +242,79 @@ class ShioajiClient:
         except Exception as e:
             logger.error(f"Unsubscribe failed: {e}")
             return False
+
+    def get_multi_tf_klines(
+        self,
+        ticker: str,
+        intervals: tuple[str, ...] = ("5m", "15m", "1h"),
+        *,
+        min_fetch_interval_secs: float = 120.0,
+        warmup_days: int = 30,
+        incremental_days: int = 1,
+        force_refresh: bool = False,
+    ) -> Dict[str, pd.DataFrame]:
+        """
+        低流量多週期 K 棒取得器（參考 tw-trading-unified IngestionService 的 120s 限流 + 增量合併）：
+        - 首次暖機抓一次 warmup_days（30 天）1m K 棒存入記憶體快取；
+        - 後續每隔 min_fetch_interval_secs（預設 120 秒）僅增量抓最近 1 天 1m K 棒合併進快取；
+        - 所有週期（5m / 15m / 1h）皆從同一份記憶體 1m 快取於本機重採樣，單日總流量 < 5 MB。
+        """
+        if not self.is_logged_in:
+            return {}
+
+        now_ts = time.time()
+        cached_1m = self._kbar_1m_cache.get(ticker)
+        last_fetch = self._last_kbars_fetch_at.get(ticker, 0.0)
+        need_fetch = force_refresh or cached_1m is None or cached_1m.empty or (now_ts - last_fetch >= min_fetch_interval_secs)
+
+        if need_fetch:
+            try:
+                contract = self.get_futures_contract(ticker)
+                if not contract:
+                    return {}
+                lookback = warmup_days if (cached_1m is None or cached_1m.empty) else incremental_days
+                start_date = (datetime.now() - timedelta(days=lookback)).strftime("%Y-%m-%d")
+                kbars = self.api.kbars(contract, start=start_date)
+                df_new = pd.DataFrame({**kbars})
+                if not df_new.empty:
+                    df_new.ts = pd.to_datetime(df_new.ts)
+                    df_new.set_index("ts", inplace=True)
+                    df_new = df_new[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Open", "High", "Low", "Close"])
+                    if cached_1m is not None and not cached_1m.empty:
+                        merged = pd.concat([cached_1m, df_new])
+                        merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+                        # 保留最近 35 天避免記憶體無限增長
+                        cutoff = merged.index[-1] - timedelta(days=35)
+                        cached_1m = merged[merged.index >= cutoff]
+                    else:
+                        cached_1m = df_new.sort_index()
+                    self._kbar_1m_cache[ticker] = cached_1m
+                    self._last_kbars_fetch_at[ticker] = now_ts
+                elif cached_1m is None or cached_1m.empty:
+                    return {}
+            except Exception as e:
+                logger.error(f"get_multi_tf_klines failed for {ticker}: {e}")
+                if cached_1m is None or cached_1m.empty:
+                    return {}
+
+        if cached_1m is None or cached_1m.empty:
+            return {}
+
+        out: Dict[str, pd.DataFrame] = {}
+        for iv in intervals:
+            rule = INTERVAL_MAP.get(iv, iv)
+            if rule == "1min":
+                out[iv] = cached_1m.copy()
+            else:
+                resampled = cached_1m.resample(rule, label="right", closed="left").agg({
+                    "Open": "first",
+                    "High": "max",
+                    "Low": "min",
+                    "Close": "last",
+                    "Volume": "sum",
+                })
+                out[iv] = resampled.dropna(subset=["Open", "High", "Low", "Close"])
+        return out
 
     def get_kline(self, ticker: str, interval: str = "5m"):
         """

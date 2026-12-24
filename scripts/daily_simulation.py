@@ -663,11 +663,12 @@ def run_simulation(ticker="TMF"):
                     time.sleep(POLL_INTERVAL)
                     continue
 
-            # 1. 抓取數據
+            # 1. 抓取數據（使用 120s 限流增量快取，一次抓取 1m 並於本機重採樣 5m/15m/1h，避免觸發 Shioaji 500MB 每日流量上限）
             processed_data = {}
             got_live_5m = False
+            multi_klines = shioaji.get_multi_tf_klines(ticker, intervals=("5m", "15m", "1h")) if not is_weekend_test else {}
             for tf in ["5m", "15m", "1h"]:
-                df = shioaji.get_kline(ticker, interval=tf)
+                df = multi_klines.get(tf, pd.DataFrame())
                 from_live = not df.empty and df["Close"].median() > 20000
                 if from_live and tf == "5m":
                     got_live_5m = True
