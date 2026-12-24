@@ -318,7 +318,7 @@ class ShioajiClient:
         intervals: tuple[str, ...] = ("5m", "15m", "1h"),
         *,
         min_fetch_interval_secs: float = 120.0,
-        warmup_days: int = 30,
+        warmup_days: int = 25,  # Shioaji api.kbars() 限制日期區間不可超過 30 天，25 天安全且足夠 1h EMA 暖機
         incremental_days: int = 1,
         force_refresh: bool = False,
     ) -> Dict[str, pd.DataFrame]:
@@ -405,7 +405,7 @@ class ShioajiClient:
             if interval in ("15m", "30m"):
                 lookback_days = 10
             elif interval in ("60m", "1h"):
-                lookback_days = 30
+                lookback_days = 25  # 避免超過 Shioaji 30 天限制
             start_date = (datetime.now() - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
             kbars = self.api.kbars(contract, start=start_date)
             df = pd.DataFrame({**kbars})
