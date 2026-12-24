@@ -337,9 +337,9 @@ def run_simulation(ticker="TMF"):
     TRAILING_ENABLED = RISK.get('trailing_stop_enabled', False)
     BREAK_EVEN_PTS = RISK.get('break_even_pts', 0)
 
-    def execute_trade(signal: str, price: float, ts, lots: int, *, stop_loss=None, break_even_trigger=None, exit_reason: str = None):
+    def execute_trade(signal: str, price: float, ts, lots: int, *, stop_loss=None, break_even_trigger=None, exit_reason: str = None, entry_reason: str = None):
         """
-        執行交易並發送通知（僅 LIVE 模式）
+        執行交易並發送通知（僅 LIVE 模式），並記錄觸發 K 棒時間（bar_ts）與實際執行時間（exec_time）方便複盤
         """
         action = None
         if signal == "BUY":
@@ -368,18 +368,21 @@ def run_simulation(ticker="TMF"):
             exit_reason=exit_reason,
         )
 
-        # 在 execute_signal 結算完成後寫入結構化交易紀錄（含實際 PnL 與平倉原因），供 Dashboard 讀取
+        # 在 execute_signal 結算完成後寫入結構化交易紀錄（含實際 PnL、觸發 K 棒時間 bar_ts 與實際執行時間 exec_time）
         if result:
             realized_pnl = 0.0
             if signal in {"EXIT", "PARTIAL_EXIT"} and trader.trades:
                 realized_pnl = float(trader.trades[-1].get("pnl_cash", 0.0))
+            bar_ts_str = ts.strftime("%Y-%m-%d %H:%M:%S") if hasattr(ts, "strftime") else str(ts)
             save_trade({
                 'type': signal,
                 'timestamp': ts,
+                'bar_ts': bar_ts_str,
+                'exec_time': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 'price': float(price),
                 'lots': int(lots),
                 'pnl': round(realized_pnl, 2),
-                'reason': exit_reason or '',
+                'reason': exit_reason or entry_reason or '',
             })
         
         # 🚀 發送交易通知（LIVE: email, PAPER: console）
@@ -878,7 +881,7 @@ def run_simulation(ticker="TMF"):
                         if fill_price is not None:
                             console.print(f"[dim]🎯 Entry Signal ({entry_reason}): {entry_sig} @ {fill_price:.0f} [{fill_note}] | score={score:.1f} | SL={stop_loss_pts} / TP={TAKE_PROFIT_PTS}[/dim]")
                             be_arg = BREAK_EVEN_PTS if BREAK_EVEN_PTS > 0 else None
-                            res = execute_trade(entry_sig, fill_price, timestamp, MGMT["lots_per_trade"], stop_loss=stop_loss_pts, break_even_trigger=be_arg)
+                            res = execute_trade(entry_sig, fill_price, timestamp, MGMT["lots_per_trade"], stop_loss=stop_loss_pts, break_even_trigger=be_arg, entry_reason=entry_reason)
                             if res:
                                 last_entry_bar = timestamp
 
