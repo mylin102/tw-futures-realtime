@@ -133,3 +133,29 @@ def test_connect_for_session_retries_with_backoff_and_succeeds(monkeypatch):
     assert sleeps == [15]
     shioaji.setup_event_callback.assert_called_once()
     shioaji.subscribe_bidask.assert_called_once_with(contract)
+
+
+def test_holiday_calendar_blocks_session_and_preopen():
+    """驗證 config/holidays_custom.json 存在且國定休市日（含 2026-12-25）不會誤判開盤或提前登入"""
+    import json
+    from scripts.daily_simulation import get_market_status
+    from squeeze_futures.utils.date_utils import CUSTOM_HOLIDAYS_PATH, load_holidays
+
+    assert CUSTOM_HOLIDAYS_PATH.exists(), "config/holidays_custom.json must exist"
+    shipped = set(json.loads(CUSTOM_HOLIDAYS_PATH.read_text(encoding="utf-8")))
+    for required in ("2026-02-12", "2026-02-13", "2026-09-25", "2026-09-28", "2026-10-26", "2026-12-25"):
+        assert required in shipped
+        assert required in load_holidays()
+
+    # 2026-12-25（週五，行憲紀念日休市）：日盤、開盤前、夜盤與次日凌晨皆應為休市不佔線
+    assert is_preopen_window(datetime(2026, 12, 25, 8, 43)) is False
+    assert get_market_status(datetime(2026, 12, 25, 10, 0))["open"] is False
+    assert should_hold_session(datetime(2026, 12, 25, 10, 0)) is False
+    assert is_preopen_window(datetime(2026, 12, 25, 14, 58)) is False
+    assert get_market_status(datetime(2026, 12, 25, 16, 0))["open"] is False
+    assert should_hold_session(datetime(2026, 12, 26, 2, 0)) is False
+
+    # 2026-12-24（週四，休市前一個交易日）的夜盤 15:00 ~ 12/25 05:00 仍正常開盤
+    assert get_market_status(datetime(2026, 12, 24, 15, 5))["open"] is True
+    assert get_market_status(datetime(2026, 12, 25, 2, 0))["open"] is True
+    assert should_hold_session(datetime(2026, 12, 25, 2, 0)) is True

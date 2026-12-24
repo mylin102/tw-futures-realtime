@@ -2,7 +2,7 @@ import sys
 import os
 import time
 import yaml
-from datetime import datetime
+from datetime import datetime, timedelta
 import pandas as pd
 from rich.console import Console
 
@@ -18,7 +18,11 @@ from squeeze_futures.engine.indicators import calculate_futures_squeeze, calcula
 from squeeze_futures.report.notifier import send_email_notification
 from squeeze_futures.data.data_storage import save_kbar, save_trade, get_storage
 from squeeze_futures.data.kbar_writer import RawKbarWriter, consolidate_kbars_to_master  # 盤中原始 K 棒持久化與收盤主檔合併
-from squeeze_futures.utils.date_utils import get_session_date_str  # 台期所交易日判定（夜盤 15:00 起歸屬次一交易日）
+from squeeze_futures.utils.date_utils import (  # 台期所交易日與休市表判定（對齊 tw-trading-unified holidays_custom.json）
+    get_session_date_str,
+    is_holiday_or_weekend,
+    load_holidays,
+)
 
 console = Console()
 
@@ -234,24 +238,30 @@ def check_funds_for_live(shioaji, lots, min_margin_per_lot=25000):
         return False
     return True
 
-def get_market_status(now: datetime | None = None):
-    """判定台期所日盤（08:45~13:45）與夜盤（15:00~次日 05:00）開市狀態"""
+def get_market_status(now: datetime | None = None, holidays=None):
+    """
+    判定台期所日盤（08:45~13:45）與夜盤（15:00~次日 05:00）開市狀態。
+    納入 config/holidays_custom.json 台灣國定休市表，避免休市日誤判開盤導致無資料或佔線。
+    """
     now = now or datetime.now()
-    weekday, current_time = now.weekday(), now.hour * 100 + now.minute
-    is_day = (0 <= weekday <= 4) and (845 <= current_time < 1345)
-    is_night = ((0 <= weekday <= 4) and (current_time >= 1500)) or ((1 <= weekday <= 5) and (current_time < 500))
+    h_set = load_holidays(holidays)
+    current_time = now.hour * 100 + now.minute
+    today_closed = is_holiday_or_weekend(now.date(), h_set)
+    prev_day_closed = is_holiday_or_weekend((now - timedelta(days=1)).date(), h_set)
+
+    is_day = (not today_closed) and (845 <= current_time < 1345)
+    is_night = ((not today_closed) and (current_time >= 1500)) or ((not prev_day_closed) and (current_time < 500))
     is_near_close = (is_day and current_time >= 1340) or (is_night and current_time >= 455)
     return {"open": is_day or is_night, "near_close": is_near_close}
 
 
-def is_preopen_window(now: datetime | None = None, preopen_mins: int = 3) -> bool:
+def is_preopen_window(now: datetime | None = None, preopen_mins: int = 3, holidays=None) -> bool:
     """
     判定是否位於開盤前準備視窗（預設提前 3 分鐘：日盤 08:42~08:44、夜盤 14:57~14:59）。
-    於此時段提前登入 Shioaji、下載合約與暖機 K 棒，確保開盤準時無缺口且休市期間不佔線。
+    於此時段提前登入 Shioaji、下載合約與暖機 K 棒；週末與國定休市日一律回傳 False。
     """
     now = now or datetime.now()
-    wd = now.weekday()
-    if wd > 4:
+    if is_holiday_or_weekend(now.date(), holidays):
         return False
     cur_mins = now.hour * 60 + now.minute
     day_open = 8 * 60 + 45
@@ -259,10 +269,12 @@ def is_preopen_window(now: datetime | None = None, preopen_mins: int = 3) -> boo
     return (day_open - preopen_mins <= cur_mins < day_open) or (night_open - preopen_mins <= cur_mins < night_open)
 
 
-def should_hold_session(now: datetime | None = None, preopen_mins: int = 3) -> bool:
-    """僅在開盤中或開盤前準備視窗持有 Shioaji 連線，休市期間不佔線"""
+def should_hold_session(now: datetime | None = None, preopen_mins: int = 3, holidays=None) -> bool:
+    """僅在開盤中或開盤前準備視窗持有 Shioaji 連線，休市與國定假日期間不佔線"""
     now = now or datetime.now()
-    return get_market_status(now)["open"] or is_preopen_window(now, preopen_mins=preopen_mins)
+    return get_market_status(now, holidays=holidays)["open"] or is_preopen_window(
+        now, preopen_mins=preopen_mins, holidays=holidays
+    )
 
 
 def disconnect_for_off_hours(shioaji, contract, kbar_writer, trader) -> bool:
@@ -556,7 +568,7 @@ def run_simulation(ticker="TMF"):
         生成並發送每日交易報告（HTML 格式，含權益曲線）
         """
         import json
-        from datetime import datetime
+        from datetime import datetime, timedelta
         
         trades = trader.trades
         pnl = trader.balance - 100000

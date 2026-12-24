@@ -8,24 +8,62 @@
   * 例如：週五 15:00 ~ 週六 05:00 皆歸屬下週一交易日
 """
 from datetime import date, datetime, timedelta
+import json
+from pathlib import Path
 from typing import Iterable, Optional, Union
 import pandas as pd
 
-# 台灣主要國定休市日（YYYY-MM-DD），可透過 holidays 參數覆蓋或擴充
+# 專案內建台灣休市日清單路徑（與 tw-trading-unified config/holidays_custom.json 對齊）
+CUSTOM_HOLIDAYS_PATH = Path(__file__).resolve().parents[3] / "config" / "holidays_custom.json"
+
+# 台灣主要國定休市日預設備援（YYYY-MM-DD），啟動時會與 config/holidays_custom.json 合併
 DEFAULT_TW_HOLIDAYS: set[str] = {
-    # 2026
+    # 2026（含官方國定假日與券商交割結算休市日）
     "2026-01-01",
-    "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19", "2026-02-20",
-    "2026-02-27",
-    "2026-04-03", "2026-04-06",
+    "2026-02-12", "2026-02-13",
+    "2026-02-15", "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19", "2026-02-20",
+    "2026-02-27", "2026-02-28",
+    "2026-04-03", "2026-04-04", "2026-04-05", "2026-04-06",
     "2026-05-01",
     "2026-06-19",
-    "2026-09-25",
-    "2026-10-09",
+    "2026-09-25", "2026-09-28",
+    "2026-10-09", "2026-10-10", "2026-10-25", "2026-10-26",
     "2026-12-25",
     # 2027
     "2027-01-01",
 }
+
+
+def load_holidays(holidays: Optional[Iterable[str]] = None) -> set[str]:
+    """
+    載入台灣期貨休市日集合（YYYY-MM-DD）。
+    若傳入 holidays 參數則直接使用；否則合併 DEFAULT_TW_HOLIDAYS 與 config/holidays_custom.json。
+    """
+    if holidays is not None:
+        return set(holidays)
+
+    h_set = set(DEFAULT_TW_HOLIDAYS)
+    if CUSTOM_HOLIDAYS_PATH.exists():
+        try:
+            with open(CUSTOM_HOLIDAYS_PATH, "r", encoding="utf-8") as f:
+                custom = json.load(f)
+                if isinstance(custom, list):
+                    h_set.update(str(x) for x in custom)
+        except Exception:
+            pass
+    return h_set
+
+
+def is_holiday_or_weekend(
+    d: Union[date, datetime, pd.Timestamp],
+    holidays: Optional[Iterable[str]] = None,
+) -> bool:
+    """判定指定日期是否為週末或台灣期貨休市日"""
+    if isinstance(d, pd.Timestamp):
+        d = d.to_pydatetime()
+    target_date = d.date() if isinstance(d, datetime) else d
+    h_set = load_holidays(holidays)
+    return target_date.weekday() >= 5 or target_date.strftime("%Y-%m-%d") in h_set
 
 
 def get_trading_day(
@@ -39,7 +77,7 @@ def get_trading_day(
     if dt is None:
         dt = datetime.now()
 
-    h_set = set(holidays) if holidays is not None else DEFAULT_TW_HOLIDAYS
+    h_set = load_holidays(holidays)
 
     # 向量化輸入處理
     if isinstance(dt, pd.Series):
@@ -74,33 +112,33 @@ def get_session_date_str(
     return t_day.strftime("%Y%m%d")
 
 
-def is_taifex_trading_session(dt: Optional[Union[datetime, pd.Timestamp]] = None) -> bool:
+def is_taifex_trading_session(
+    dt: Optional[Union[datetime, pd.Timestamp]] = None,
+    holidays: Optional[Iterable[str]] = None,
+) -> bool:
     """
-    判定是否位於台期所期貨交易時段內：
-    - 日盤：08:45 ~ 13:45（週一～週五）
-    - 夜盤：15:00 ~ 次日 05:00（週一 15:00 ～ 週六 05:00）
+    判定是否位於台期所期貨交易時段內（含週末與國定休市日判定）：
+    - 日盤：08:45 ~ 13:45（非週末且非休市日）
+    - 夜盤：15:00 ~ 次日 05:00（開盤當日非週末且非休市日；跨午夜 00:00~05:00 依前一日判定）
     """
+    return get_taifex_session_label(dt, holidays=holidays) != "CLOSED"
+
+
+def get_taifex_session_label(
+    dt: Optional[Union[datetime, pd.Timestamp]] = None,
+    holidays: Optional[Iterable[str]] = None,
+) -> str:
+    """回傳盤別標籤：'DAY'、'NIGHT' 或 'CLOSED'（納入 config/holidays_custom.json 休市表）"""
     if dt is None:
         dt = datetime.now()
     if isinstance(dt, pd.Timestamp):
         dt = dt.to_pydatetime()
-    wd = dt.weekday()
+    h_set = load_holidays(holidays)
     hm = dt.hour * 100 + dt.minute
-    is_day = (0 <= wd <= 4) and (845 <= hm < 1345)
-    is_night = ((0 <= wd <= 4) and (hm >= 1500)) or ((1 <= wd <= 5) and (hm < 500))
-    return is_day or is_night
-
-
-def get_taifex_session_label(dt: Optional[Union[datetime, pd.Timestamp]] = None) -> str:
-    """回傳盤別標籤：'DAY'、'NIGHT' 或 'CLOSED'"""
-    if dt is None:
-        dt = datetime.now()
-    if isinstance(dt, pd.Timestamp):
-        dt = dt.to_pydatetime()
-    wd = dt.weekday()
-    hm = dt.hour * 100 + dt.minute
-    if (0 <= wd <= 4) and (845 <= hm < 1345):
+    if (845 <= hm < 1345) and not is_holiday_or_weekend(dt.date(), h_set):
         return "DAY"
-    if ((0 <= wd <= 4) and (hm >= 1500)) or ((1 <= wd <= 5) and (hm < 500)):
+    if (hm >= 1500) and not is_holiday_or_weekend(dt.date(), h_set):
+        return "NIGHT"
+    if (hm < 500) and not is_holiday_or_weekend((dt - timedelta(days=1)).date(), h_set):
         return "NIGHT"
     return "CLOSED"
