@@ -215,7 +215,7 @@ class ImprovedStrategy:
         trailing_distance = self.config.get('trailing_distance', 15)
         
         # 時間過濾：跳過 21, 22 點
-        skip_hours = self.config.get('skip_hours', [21, 22])
+        skip_hours = self.config.get('skip_hours', [])
         
         balance = initial_balance
         has_tp1_hit = False
