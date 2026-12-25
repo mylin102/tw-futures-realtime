@@ -30,9 +30,7 @@ risk_mgmt:
   ma_stop_multiplier: 1.0
   ma_stop_ticks: 10
   ma_stop_type: below
-  skip_hours:
-  - 21
-  - 22
+  skip_hours: []  # 移除 21、22 點過濾（2026-12-25 決定）：停損已改為 60 點，原依據為舊版 30 點停損的震盪問題
   stop_loss_pts: 60  # 固定停損 60 點（1R）
   take_profit_pts: 180  # 固定停利 180 點（3R，與停損成 3:1）
   time_filter_enabled: true
