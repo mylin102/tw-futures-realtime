@@ -70,7 +70,7 @@ def run_improved_simulation(ticker="TMF"):
     
     # 【改進 1】時間過濾
     TIME_FILTER = RISK.get('time_filter_enabled', True)
-    SKIP_HOURS = RISK.get('skip_hours', [21, 22])
+    SKIP_HOURS = RISK.get('skip_hours', [])
     
     # 【改進 2】移動停損
     TRAILING_STOP = RISK.get('trailing_stop_enabled', True)
