@@ -505,8 +505,10 @@ def run_simulation(ticker="TMF"):
         # 在 execute_signal 結算完成後寫入結構化交易紀錄（含實際 PnL、觸發 K 棒時間 bar_ts 與實際執行時間 exec_time）
         if result:
             realized_pnl = 0.0
+            realized_pts = 0.0
             if signal in {"EXIT", "PARTIAL_EXIT"} and trader.trades:
                 realized_pnl = float(trader.trades[-1].get("pnl_cash", 0.0))
+                realized_pts = float(trader.trades[-1].get("pnl_points", 0.0))
             bar_ts_str = ts.strftime("%Y-%m-%d %H:%M:%S") if hasattr(ts, "strftime") else str(ts)
             save_trade({
                 'type': signal,
@@ -516,6 +518,8 @@ def run_simulation(ticker="TMF"):
                 'price': float(price),
                 'lots': int(lots),
                 'pnl': round(realized_pnl, 2),
+                'pnl_cash': round(realized_pnl, 2),
+                'pnl_pts': round(realized_pts, 2),
                 'reason': exit_reason or entry_reason or '',
             })
         

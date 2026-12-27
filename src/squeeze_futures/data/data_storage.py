@@ -154,8 +154,9 @@ class DataStorage:
                 'direction': t.get('direction', ''),  # LONG, SHORT
                 'price': t.get('price', 0),
                 'lots': t.get('lots', 1),
-                'pnl_pts': t.get('pnl_pts', 0),
-                'pnl_cash': t.get('pnl_cash', 0),
+                # 相容舊紀錄：寫入端只帶 'pnl'（現金損益），point 值可能叫 pnl_points
+                'pnl_pts': t.get('pnl_pts', t.get('pnl_points', 0)),
+                'pnl_cash': t.get('pnl_cash', t.get('pnl', 0)),
                 'reason': t.get('reason', ''),  # STOP_LOSS, TAKE_PROFIT, VWAP, EOD
             }
             standardized.append(std)
