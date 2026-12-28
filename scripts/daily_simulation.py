@@ -17,6 +17,7 @@ from squeeze_futures.engine.bbo_execution import BBOExecutionSimulator  # 真實
 from squeeze_futures.engine.indicators import calculate_futures_squeeze, calculate_mtf_alignment, calculate_atr
 from squeeze_futures.report.notifier import send_email_notification
 from squeeze_futures.data.data_storage import save_kbar, save_trade, get_storage
+from squeeze_futures.data.clean_bars import fetch_1m_bars, save_session
 from squeeze_futures.data.kbar_writer import RawKbarWriter, consolidate_kbars_to_master  # 盤中原始 K 棒持久化與收盤主檔合併
 from squeeze_futures.utils.date_utils import (  # 台期所交易日與休市表判定（對齊 tw-trading-unified holidays_custom.json）
     get_session_date_str,
@@ -30,6 +31,7 @@ from squeeze_futures.utils.session_guards import (
 )
 
 console = Console()
+CLEAN_CAPTURE_DELAY_SECS = 60
 
 # 初始化數據儲存
 data_storage = get_storage("TMF")
@@ -426,6 +428,25 @@ def run_simulation(ticker="TMF"):
         path = os.path.join(out_dir, f"{ticker}_{tf}_{ts}.csv")
         df.to_csv(path)
         console.print(f"[dim]📦 kbars snapshot saved: {path} ({len(df)} bars, Close {df['Close'].min():.0f}~{df['Close'].max():.0f})[/dim]")
+
+    def _capture_clean_bars():
+        """收盤後、登出前保存定稿 1 分 K；任何失敗只記錄，不得中斷主迴圈。"""
+        if not shioaji.is_logged_in or contract is None:
+            console.print("[yellow]⚠️ Clean 1m capture skipped: not logged in[/yellow]")
+            return
+        try:
+            time.sleep(CLEAN_CAPTURE_DELAY_SECS)  # 等券商補齊收盤那一分鐘
+            now = datetime.now()
+            report = save_session(
+                fetch_1m_bars(shioaji.api, contract, now),
+                get_session_date_str(now),
+                getattr(contract, "code", ticker),
+                os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "clean", f"{ticker}_1m"),
+                now,
+            )
+            console.print(f"[dim]🧾 Clean 1m bars: {report}[/dim]")
+        except Exception as e:
+            console.print(f"[yellow]⚠️ Clean 1m capture failed: {e}[/yellow]")
 
     def _ensure_session_ready():
         """確保 Shioaji 已登入、合約已訂閱、K 棒寫入器已就緒且完成暖機快照"""
@@ -890,6 +911,7 @@ def run_simulation(ticker="TMF"):
                     if not latest_live_5m.empty:
                         consolidate_kbars_to_master(latest_live_5m, master_kbars_path)
                         latest_live_5m = pd.DataFrame()
+                    _capture_clean_bars()
                     session_was_open = False
 
                 if wait_for_open:

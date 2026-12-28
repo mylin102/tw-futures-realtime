@@ -23,6 +23,7 @@ logs/
 # Data and exports
 data/*.rpt
 data/*.csv
+data/clean/
 exports/
 
 # Reports
