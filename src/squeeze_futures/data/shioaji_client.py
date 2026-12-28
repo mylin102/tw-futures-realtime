@@ -51,6 +51,15 @@ INTERVAL_MAP = {
     "1h": "1h",
 }
 
+def _kbars_end_date() -> str:
+    """
+    每次呼叫時計算 api.kbars() 的結束日。
+    Shioaji 的 end 預設值在匯入套件時就固定，長駐程序若不傳 end，跨日後只會拿到舊資料。
+    往後多抓 3 天，涵蓋歸屬到下一交易日（含週末）的夜盤 K 棒。
+    """
+    return (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d")
+
+
 class ShioajiClient:
     def __init__(self):
         self.api = None
@@ -355,7 +364,7 @@ class ShioajiClient:
                     return {}
                 lookback = warmup_days if (cached_1m is None or cached_1m.empty) else incremental_days
                 start_date = (datetime.now() - timedelta(days=lookback)).strftime("%Y-%m-%d")
-                kbars = self.api.kbars(contract, start=start_date)
+                kbars = self.api.kbars(contract, start=start_date, end=_kbars_end_date())
                 df_new = pd.DataFrame({**kbars})
                 if not df_new.empty:
                     df_new.ts = pd.to_datetime(df_new.ts)
@@ -424,7 +433,7 @@ class ShioajiClient:
             elif interval in ("60m", "1h"):
                 lookback_days = 25  # 避免超過 Shioaji 30 天限制
             start_date = (datetime.now() - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
-            kbars = self.api.kbars(contract, start=start_date)
+            kbars = self.api.kbars(contract, start=start_date, end=_kbars_end_date())
             df = pd.DataFrame({**kbars})
             if df.empty: return df
             df.ts = pd.to_datetime(df.ts)
