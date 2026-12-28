@@ -23,6 +23,11 @@ from squeeze_futures.utils.date_utils import (  # 台期所交易日與休市表
     is_holiday_or_weekend,
     load_holidays,
 )
+from squeeze_futures.utils.session_guards import (
+    is_bar_fresh,
+    session_close_exit_price,
+    trades_for_session,
+)
 
 console = Console()
 
@@ -374,6 +379,7 @@ def run_simulation(ticker="TMF"):
     # 從配置文件讀取監控設定
     POLL_INTERVAL = MONITOR.get('poll_interval_secs', 30)
     PB_CONFIRM_BARS = MONITOR.get('pb_confirmation_bars', 12)
+    MAX_BAR_AGE_SECS = MONITOR.get('max_bar_age_secs', 600)  # 超過此秒數的 5m K 棒不得用於訊號
 
     trader = PaperTrader(
         ticker=ticker,
@@ -471,6 +477,37 @@ def run_simulation(ticker="TMF"):
     TRAILING_ENABLED = RISK.get('trailing_stop_enabled', False)
     BREAK_EVEN_PTS = RISK.get('break_even_pts', 0)
 
+    STATE_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "exports", "state", f"paper_state_{ticker}.json")
+    # 僅 PAPER 模式持久化（LIVE 以券商部位為準），WEEKEND_TEST 不得污染狀態檔
+    persist_state = not LIVE_TRADING and os.getenv("WEEKEND_TEST") != "1"
+    last_known_price = None
+
+    def _persist_state():
+        if not persist_state:
+            return
+        try:
+            trader.save_state(STATE_PATH, extra={
+                "has_tp1_hit": has_tp1_hit,
+                "last_entry_bar": str(last_entry_bar) if last_entry_bar is not None else None,
+                "last_price": float(last_known_price) if last_known_price is not None else None,
+            })
+        except Exception as e:
+            console.print(f"[bold red]⚠️ Failed to save paper state: {e}[/bold red]")
+
+    if persist_state:
+        try:
+            restored = trader.load_state(STATE_PATH)
+        except Exception as e:
+            restored = None
+            console.print(f"[bold red]⚠️ Failed to load paper state ({STATE_PATH}): {e}[/bold red]")
+        if restored is not None:
+            has_tp1_hit = restored.get("has_tp1_hit", False)
+            last_known_price = restored.get("last_price")
+            if restored.get("last_entry_bar"):
+                last_entry_bar = pd.Timestamp(restored["last_entry_bar"])
+            if trader.position != 0:
+                console.print(f"[bold yellow]♻️ Restored open position: {trader.position} @ {trader.entry_price:.0f} (SL={trader.current_stop_loss})[/bold yellow]")
+
     def execute_trade(signal: str, price: float, ts, lots: int, *, stop_loss=None, break_even_trigger=None, exit_reason: str = None, entry_reason: str = None):
         """
         執行交易並發送通知（僅 LIVE 模式），並記錄觸發 K 棒時間（bar_ts）與實際執行時間（exec_time）方便複盤
@@ -501,6 +538,9 @@ def run_simulation(ticker="TMF"):
             break_even_trigger=break_even_trigger,
             exit_reason=exit_reason,
         )
+
+        if result:
+            _persist_state()
 
         # 在 execute_signal 結算完成後寫入結構化交易紀錄（含實際 PnL、觸發 K 棒時間 bar_ts 與實際執行時間 exec_time）
         if result:
@@ -567,15 +607,15 @@ def run_simulation(ticker="TMF"):
             return execute_trade("EXIT", trader.current_stop_loss, ts, abs(trader.position), exit_reason="STOP_LOSS")
         return None
 
-    def _send_daily_report(trader, ticker, live_mode):
+    def _send_daily_report(trader, ticker, live_mode, trades):
         """
         生成並發送每日交易報告（HTML 格式，含權益曲線）
         """
         import json
         from datetime import datetime, timedelta
         
-        trades = trader.trades
-        pnl = trader.balance - 100000
+        pnl = sum(t['pnl_cash'] for t in trades)
+        start_balance = trader.balance - pnl
         
         # 計算交易統計
         winning = len([t for t in trades if t['pnl_cash'] > 0])
@@ -589,7 +629,7 @@ def run_simulation(ticker="TMF"):
         total_cost = sum(t.get('total_cost', 0) for t in trades)
         
         # 生成權益曲線數據
-        cumulative = 100000
+        cumulative = start_balance
         equity_data = [{'x': 0, 'y': cumulative}]
         for i, trade in enumerate(trades, 1):
             cumulative += trade['pnl_cash']
@@ -764,6 +804,49 @@ def run_simulation(ticker="TMF"):
         )
         console.print("[dim]✉️  Daily report sent[/dim]")
 
+    def _bbo_stop_or_tp(ts, quote, fallback_price=None):
+        """以盤口檢查固定停損與停利；盤口失效時僅在有新鮮 K 棒收盤價時做停損回退。"""
+        msg = None
+        # 多單用 bid 觸發停損並以實際 bid 成交；空單用 ask 觸發停損並以實際 ask 成交
+        sl_fill, sl_info = bbo_sim.check_stop_loss_fill(trader.position, trader.current_stop_loss, quote)
+        if sl_fill is not None:
+            msg = execute_trade("EXIT", sl_fill, ts, abs(trader.position), exit_reason="STOP_LOSS")
+            if msg:
+                msg = f"[{sl_info}] " + msg
+        elif sl_info == "STALE_OR_INVALID_BBO" and fallback_price is not None and trader.current_stop_loss:
+            # 若持倉期間 BBO 報價短暫失效/過期，停損仍必須回退至 K 棒收盤價檢查（加滑價懲罰），絕不讓部位裸奔
+            fallback_slip = float(EXEC.get("market_slippage_pts", 1.0))
+            side = 1 if trader.position > 0 else -1
+            if (fallback_price - trader.current_stop_loss) * side <= 0:
+                msg = execute_trade("EXIT", fallback_price - side * fallback_slip, ts, abs(trader.position), exit_reason="STOP_LOSS")
+                if msg:
+                    msg = "[FALLBACK_SL_CLOSE] " + msg
+        if not msg and trader.position != 0:
+            # 限價停利：多單需 bid >= TP、空單需 ask <= TP 才成交
+            tp_fill, tp_info = bbo_sim.check_take_profit_fill(trader.position, trader.entry_price, TAKE_PROFIT_PTS, quote)
+            if tp_fill is not None:
+                msg = execute_trade("EXIT", tp_fill, ts, abs(trader.position), exit_reason="TAKE_PROFIT")
+                if msg:
+                    msg = f"[{tp_info}] " + msg
+        return msg
+
+    def _risk_check_without_bars():
+        """抓不到 K 棒時仍要顧停損停利。"""
+        nonlocal has_tp1_hit
+        if trader.position == 0:
+            return
+        if not (USE_BBO_SIM and not live_ready and contract is not None):
+            console.print("[bold red]⚠️ Open position but no price source for stop check[/bold red]")
+            return
+        quote = shioaji.get_bbo_quote(contract, max_age_secs=bbo_sim.max_quote_age_secs)
+        msg = _bbo_stop_or_tp(datetime.now(), quote)
+        if msg:
+            console.print(f"[bold yellow]{msg}[/bold yellow]")
+            has_tp1_hit = False
+            _persist_state()
+
+    last_stale_warning = 0.0
+
     try:
         session_was_open = False
         while True:
@@ -774,20 +857,26 @@ def run_simulation(ticker="TMF"):
             if not market["open"] and not is_weekend_test:
                 # 1. 登出前務必先平倉（不得在持倉中直接登出）
                 if trader.position != 0:
-                    exit_px = trader.entry_price
+                    q_close = None
                     if USE_BBO_SIM and shioaji.is_logged_in and contract is not None:
                         q_close = shioaji.get_bbo_quote(contract, max_age_secs=bbo_sim.max_quote_age_secs)
-                        if q_close.is_valid:
-                            exit_px = q_close.bid if trader.position > 0 else q_close.ask
+                    close_ref = latest_live_5m["Close"].iloc[-1] if not latest_live_5m.empty else last_known_price
+                    exit_px, px_source = session_close_exit_price(
+                        trader.position, q_close, close_ref, trader.entry_price,
+                        slippage_pts=float(EXEC.get("market_slippage_pts", 1.0)),
+                    )
+                    if px_source != "BBO":
+                        console.print(f"[yellow]⚠️ No valid BBO at market close, exit priced from {px_source}[/yellow]")
                     execute_trade("EXIT", exit_px, now_dt, abs(trader.position), exit_reason="MARKET_CLOSE")
 
                 # 2. 維持既有的收盤報告儲存與主檔合併流程
                 if session_was_open:
                     console.print(f"\n[{now_dt.strftime('%H:%M:%S')}] Market Closed. Saving session report...")
+                    session_trades = trades_for_session(trader.trades, current_trading_day)
                     if live_ready:
-                        _send_daily_report(trader, ticker, live_ready)
+                        _send_daily_report(trader, ticker, live_ready, session_trades)
                     else:
-                        trader.save_report()
+                        trader.save_report(session_trades)
                     if not latest_live_5m.empty:
                         consolidate_kbars_to_master(latest_live_5m, master_kbars_path)
                         latest_live_5m = pd.DataFrame()
@@ -909,11 +998,13 @@ def run_simulation(ticker="TMF"):
                     console.print(f"[yellow]⚠️ No live 5m kbars ({consecutive_empty_polls}/2)[/yellow]")
                     if consecutive_empty_polls >= 2:
                         shioaji.connection_dropped = True
+                    _risk_check_without_bars()
                     time.sleep(POLL_INTERVAL)
                     continue
 
             if "5m" not in processed_data or "15m" not in processed_data:
                 if is_weekend_test: break
+                _risk_check_without_bars()
                 time.sleep(POLL_INTERVAL)
                 continue
                 
@@ -922,6 +1013,12 @@ def run_simulation(ticker="TMF"):
             score = calculate_mtf_alignment(processed_data, weights=STRATEGY["weights"])['score']
             last_price, vwap = last_5m['Close'], last_5m['vwap']
             timestamp = last_5m.name
+            bar_is_fresh = is_weekend_test or is_bar_fresh(timestamp, datetime.now(), MAX_BAR_AGE_SECS)
+            if bar_is_fresh:
+                last_known_price = last_price
+            elif time.time() - last_stale_warning >= 600:
+                console.print(f"[bold yellow]⚠️ Latest 5m bar is stale ({timestamp}); entries and bar-based exits are paused[/bold yellow]")
+                last_stale_warning = time.time()
             
             # 取得即時真實 Bid/Ask 五檔報價（PAPER 模式下以真實盤口價模擬成交，而非理想收盤價）
             bbo_quote = shioaji.get_bbo_quote(contract, max_age_secs=bbo_sim.max_quote_age_secs) if (USE_BBO_SIM and not live_ready) else None
@@ -947,12 +1044,13 @@ def run_simulation(ticker="TMF"):
 
             # --- 2. 風控、固定停利與分批平倉 ---
             if trader.position != 0:
+                risk_ts = timestamp if bar_is_fresh else datetime.now()
                 # 僅在啟用移動停損或保本停損時才更新動態停損價
-                if TRAILING_ENABLED or BREAK_EVEN_PTS > 0:
+                if bar_is_fresh and (TRAILING_ENABLED or BREAK_EVEN_PTS > 0):
                     trader.update_trailing_stop(last_price)
 
                 # 分批停利（3:1 模式下為關閉）
-                if TP.get('enabled', False) and abs(trader.position) == MGMT['lots_per_trade'] and not has_tp1_hit:
+                if bar_is_fresh and TP.get('enabled', False) and abs(trader.position) == MGMT['lots_per_trade'] and not has_tp1_hit:
                     pnl_pts = (last_price - trader.entry_price) * (1 if trader.position > 0 else -1)
                     if pnl_pts >= TP['tp1_pts']:
                         msg = execute_trade("PARTIAL_EXIT", last_price, timestamp, TP['tp1_lots'], exit_reason="TP1")
@@ -962,38 +1060,15 @@ def run_simulation(ticker="TMF"):
                 # 優先檢查固定停損，再檢查固定停利（3:1 TP），最後才看 VWAP 出場
                 stop_msg = None
                 if USE_BBO_SIM and not live_ready:
-                    # BBO 模式：多單用 bid 觸發停損並以實際 bid 成交；空單用 ask 觸發停損並以實際 ask 成交
-                    sl_fill, sl_info = bbo_sim.check_stop_loss_fill(trader.position, trader.current_stop_loss, bbo_quote)
-                    if sl_fill is not None:
-                        stop_msg = execute_trade("EXIT", sl_fill, timestamp, abs(trader.position), exit_reason="STOP_LOSS")
-                        if stop_msg:
-                            stop_msg = f"[{sl_info}] " + stop_msg
-                    elif sl_info == "STALE_OR_INVALID_BBO":
-                        # 若持倉期間 BBO 報價短暫失效/過期，停損仍必須回退至 K 棒收盤價檢查（加滑價懲罰），絕不讓部位裸奔
-                        fallback_slip = float(EXEC.get("market_slippage_pts", 1.0))
-                        if trader.position > 0 and trader.current_stop_loss and last_price <= trader.current_stop_loss:
-                            stop_msg = execute_trade("EXIT", last_price - fallback_slip, timestamp, abs(trader.position), exit_reason="STOP_LOSS")
-                            if stop_msg:
-                                stop_msg = "[FALLBACK_SL_CLOSE] " + stop_msg
-                        elif trader.position < 0 and trader.current_stop_loss and last_price >= trader.current_stop_loss:
-                            stop_msg = execute_trade("EXIT", last_price + fallback_slip, timestamp, abs(trader.position), exit_reason="STOP_LOSS")
-                            if stop_msg:
-                                stop_msg = "[FALLBACK_SL_CLOSE] " + stop_msg
-                    if not stop_msg:
-                        # 限價停利：多單需 bid >= TP、空單需 ask <= TP 才成交
-                        tp_fill, tp_info = bbo_sim.check_take_profit_fill(trader.position, trader.entry_price, TAKE_PROFIT_PTS, bbo_quote)
-                        if tp_fill is not None:
-                            stop_msg = execute_trade("EXIT", tp_fill, timestamp, abs(trader.position), exit_reason="TAKE_PROFIT")
-                            if stop_msg:
-                                stop_msg = f"[{tp_info}] " + stop_msg
-                else:
+                    stop_msg = _bbo_stop_or_tp(risk_ts, bbo_quote, last_price if bar_is_fresh else None)
+                elif bar_is_fresh:
                     stop_msg = check_stop_loss(timestamp, last_price)
                     if not stop_msg and check_take_profit(trader.position, trader.entry_price, last_price, TAKE_PROFIT_PTS):
                         tp_price = trader.entry_price + (TAKE_PROFIT_PTS if trader.position > 0 else -TAKE_PROFIT_PTS)
                         stop_msg = execute_trade("EXIT", tp_price, timestamp, abs(trader.position), exit_reason="TAKE_PROFIT")
                         if stop_msg:
                             stop_msg = "[TP 3:1] " + stop_msg
-                if not stop_msg and RISK.get("exit_on_vwap", False):
+                if not stop_msg and bar_is_fresh and trader.position != 0 and RISK.get("exit_on_vwap", False):
                     if (trader.position > 0 and last_price < vwap and not last_5m['opening_bullish']) or \
                        (trader.position < 0 and last_price > vwap and not last_5m['opening_bearish']):
                         stop_msg = execute_trade("EXIT", last_price, timestamp, abs(trader.position), exit_reason="VWAP")
@@ -1005,7 +1080,7 @@ def run_simulation(ticker="TMF"):
                     has_tp1_hit = False
 
             # --- 3. 進場邏輯（僅在新收盤的完整 5m K 棒評估一次，不於同一根舊棒重複追單） ---
-            if trader.position == 0 and is_new_closed_bar and last_entry_bar != timestamp:
+            if trader.position == 0 and is_new_closed_bar and bar_is_fresh and last_entry_bar != timestamp:
                 has_tp1_hit = False
                 
                 # 計算停損點數
@@ -1051,7 +1126,10 @@ def run_simulation(ticker="TMF"):
                             res = execute_trade(entry_sig, fill_price, timestamp, MGMT["lots_per_trade"], stop_loss=stop_loss_pts, break_even_trigger=be_arg, entry_reason=entry_reason)
                             if res:
                                 last_entry_bar = timestamp
+                                _persist_state()
 
+            if trader.position != 0:
+                _persist_state()  # 保存移動停損與最新價
             time.sleep(POLL_INTERVAL)
 
     except KeyboardInterrupt: pass
