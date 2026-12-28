@@ -3,6 +3,7 @@ from datetime import datetime
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
 from squeeze_futures.engine.simulator import PaperTrader
 from squeeze_futures.utils.session_guards import (
@@ -56,3 +57,12 @@ def test_open_position_survives_restart(tmp_path):
     assert third.trades[0]["exit_time"] == datetime(2026, 12, 28, 16, 0)
     assert third.balance == second.balance
     assert PaperTrader(ticker="MXF").load_state(path) is None
+
+
+def test_incomplete_state_file_leaves_trader_untouched(tmp_path):
+    path = tmp_path / "state.json"
+    path.write_text('{"ticker": "TMF", "balance": 1, "position": 1}')
+    trader = PaperTrader(ticker="TMF")
+    with pytest.raises(KeyError):
+        trader.load_state(str(path))
+    assert (trader.position, trader.balance) == (0, 100000)

@@ -334,11 +334,12 @@ class PaperTrader:
             state = json.load(f, object_hook=decode)
         if state.get("ticker") != self.ticker:
             return None
-        for name in self._STATE_FIELDS:
-            setattr(self, name, state[name])
-        self.entry_time = state["entry_time"]
-        self.trades = state["trades"]
-        return state["extra"]
+        # 先讀齊所有欄位再套用，缺欄位時不留下半套狀態
+        values = {name: state[name] for name in (*self._STATE_FIELDS, "entry_time", "trades")}
+        extra = state["extra"]
+        for name, value in values.items():
+            setattr(self, name, value)
+        return extra
 
     def get_performance_report(self, trades: Optional[List[Dict]] = None):
         trades = self.trades if trades is None else trades

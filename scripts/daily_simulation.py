@@ -494,12 +494,15 @@ def run_simulation(ticker="TMF"):
         except Exception as e:
             console.print(f"[bold red]⚠️ Failed to save paper state: {e}[/bold red]")
 
+    state_load_failed = False  # 持倉狀態不明時禁止進場，也不覆寫原檔
     if persist_state:
         try:
             restored = trader.load_state(STATE_PATH)
         except Exception as e:
             restored = None
-            console.print(f"[bold red]⚠️ Failed to load paper state ({STATE_PATH}): {e}[/bold red]")
+            state_load_failed, persist_state = True, False
+            console.print(f"[bold red]⛔ Failed to load paper state ({STATE_PATH}): {e}. "
+                          f"Entries are disabled until the file is fixed or removed and the sim restarted.[/bold red]")
         if restored is not None:
             has_tp1_hit = restored.get("has_tp1_hit", False)
             last_known_price = restored.get("last_price")
@@ -865,9 +868,16 @@ def run_simulation(ticker="TMF"):
                         trader.position, q_close, close_ref, trader.entry_price,
                         slippage_pts=float(EXEC.get("market_slippage_pts", 1.0)),
                     )
+                    close_reason = "MARKET_CLOSE"
                     if px_source != "BBO":
-                        console.print(f"[yellow]⚠️ No valid BBO at market close, exit priced from {px_source}[/yellow]")
-                    execute_trade("EXIT", exit_px, now_dt, abs(trader.position), exit_reason="MARKET_CLOSE")
+                        ref_is_recent = not latest_live_5m.empty and (
+                            pd.Timestamp(now_dt) - latest_live_5m.index[-1] <= pd.Timedelta(seconds=MAX_BAR_AGE_SECS)
+                        )
+                        if not ref_is_recent:
+                            # 仍須平倉才能登出，但標記為估計價，避免混入可信績效
+                            close_reason = "MARKET_CLOSE_ESTIMATED"
+                        console.print(f"[yellow]⚠️ No valid BBO at market close, exit priced from {px_source} ({close_reason})[/yellow]")
+                    execute_trade("EXIT", exit_px, now_dt, abs(trader.position), exit_reason=close_reason)
 
                 # 2. 維持既有的收盤報告儲存與主檔合併流程
                 if session_was_open:
@@ -1080,7 +1090,7 @@ def run_simulation(ticker="TMF"):
                     has_tp1_hit = False
 
             # --- 3. 進場邏輯（僅在新收盤的完整 5m K 棒評估一次，不於同一根舊棒重複追單） ---
-            if trader.position == 0 and is_new_closed_bar and bar_is_fresh and last_entry_bar != timestamp:
+            if trader.position == 0 and is_new_closed_bar and bar_is_fresh and not state_load_failed and last_entry_bar != timestamp:
                 has_tp1_hit = False
                 
                 # 計算停損點數
