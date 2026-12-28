@@ -1,3 +1,4 @@
+import json
 import pandas as pd
 from datetime import datetime
 import os
@@ -301,9 +302,48 @@ class PaperTrader:
             return self.execute_signal("EXIT", self.current_stop_loss, timestamp)
         return None
 
-    def get_performance_report(self):
-        if not self.trades: return "No trades."
-        df = pd.DataFrame(self.trades)
+    _STATE_FIELDS = ("balance", "position", "entry_price", "current_stop_loss", "be_triggered", "be_points")
+
+    def save_state(self, path: str, extra: Optional[Dict] = None):
+        """原子寫入持倉與交易紀錄，讓重啟後能接續管理部位。"""
+        def encode(value):
+            if isinstance(value, datetime):
+                return {"__dt__": value.isoformat()}
+            if hasattr(value, "item"):
+                return value.item()
+            raise TypeError(f"Cannot serialize {type(value)}")
+
+        state = {name: getattr(self, name) for name in self._STATE_FIELDS}
+        state.update(ticker=self.ticker, entry_time=self.entry_time,
+                     trades=self.trades[-500:], extra=extra or {})
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = f"{path}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(state, f, default=encode)
+        os.replace(tmp, path)
+
+    def load_state(self, path: str) -> Optional[Dict]:
+        """載入 save_state 的結果並回傳 extra；沒有檔案或 ticker 不符回傳 None。"""
+        if not os.path.exists(path):
+            return None
+
+        def decode(obj):
+            return datetime.fromisoformat(obj["__dt__"]) if "__dt__" in obj else obj
+
+        with open(path) as f:
+            state = json.load(f, object_hook=decode)
+        if state.get("ticker") != self.ticker:
+            return None
+        for name in self._STATE_FIELDS:
+            setattr(self, name, state[name])
+        self.entry_time = state["entry_time"]
+        self.trades = state["trades"]
+        return state["extra"]
+
+    def get_performance_report(self, trades: Optional[List[Dict]] = None):
+        trades = self.trades if trades is None else trades
+        if not trades: return "No trades."
+        df = pd.DataFrame(trades)
         return (
             f"# 📊 Report\n"
             f"- **PnL**: {df['pnl_cash'].sum():+,.0f} TWD\n"
@@ -312,8 +352,8 @@ class PaperTrader:
             f"{df.to_markdown()}"
         )
 
-    def save_report(self):
+    def save_report(self, trades: Optional[List[Dict]] = None):
         os.makedirs("exports/simulations", exist_ok=True)
         path = f"exports/simulations/report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
-        with open(path, "w") as f: f.write(self.get_performance_report())
+        with open(path, "w") as f: f.write(self.get_performance_report(trades))
         return path

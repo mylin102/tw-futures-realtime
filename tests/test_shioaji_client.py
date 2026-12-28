@@ -4,7 +4,7 @@ from squeeze_futures.data.shioaji_client import ShioajiClient
 
 
 class DummyAPI:
-    def kbars(self, contract, start):
+    def kbars(self, contract, start, end=None):
         idx = pd.date_range("2026-03-27 08:45", periods=6, freq="1min")
         return {
             "ts": idx,
@@ -45,7 +45,7 @@ def test_get_multi_tf_klines_caches_and_rate_limits():
     calls = []
 
     class CountingAPI(DummyAPI):
-        def kbars(self, contract, start):
+        def kbars(self, contract, start, end=None):
             calls.append(start)
             return super().kbars(contract, start)
 
@@ -70,7 +70,7 @@ def test_get_multi_tf_klines_caches_and_rate_limits():
 def test_get_multi_tf_klines_blocks_incomplete_bucket_from_stale_cache():
     # 模擬 120s 快取只抓到 10:03（缺少 10:04）：即使現在已過 10:05，10:05 桶因 last_1m_ts=10:03 < 10:05 必須被擋掉
     class StaleCacheAPI:
-        def kbars(self, contract, start):
+        def kbars(self, contract, start, end=None):
             idx = pd.date_range("2026-12-24 09:55", "2026-12-24 10:03", freq="1min")
             n = len(idx)
             return {
