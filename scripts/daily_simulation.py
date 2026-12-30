@@ -532,7 +532,7 @@ def run_simulation(ticker="TMF"):
             if trader.position != 0:
                 console.print(f"[bold yellow]♻️ Restored open position: {trader.position} @ {trader.entry_price:.0f} (SL={trader.current_stop_loss})[/bold yellow]")
 
-    def execute_trade(signal: str, price: float, ts, lots: int, *, stop_loss=None, break_even_trigger=None, exit_reason: str = None, entry_reason: str = None):
+    def execute_trade(signal: str, price: float, ts, lots: int, *, stop_loss=None, break_even_trigger=None, exit_reason: str = None, entry_reason: str = None, quote=None):
         """
         執行交易並發送通知（僅 LIVE 模式），並記錄觸發 K 棒時間（bar_ts）與實際執行時間（exec_time）方便複盤
         """
@@ -585,6 +585,11 @@ def run_simulation(ticker="TMF"):
                 'pnl_cash': round(realized_pnl, 2),
                 'pnl_pts': round(realized_pts, 2),
                 'reason': exit_reason or entry_reason or '',
+                # 成交判斷所用的盤口（LIVE 或無報價時留空），供事後核對模擬成交價
+                'bid': quote.bid if quote is not None else None,
+                'ask': quote.ask if quote is not None else None,
+                'quote_time': quote.timestamp.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] if quote is not None else None,
+                'bbo_quality': quote.quality if quote is not None else "NONE",
             })
         
         # 🚀 發送交易通知（LIVE: email, PAPER: console）
@@ -834,7 +839,7 @@ def run_simulation(ticker="TMF"):
         # 多單用 bid 觸發停損並以實際 bid 成交；空單用 ask 觸發停損並以實際 ask 成交
         sl_fill, sl_info = bbo_sim.check_stop_loss_fill(trader.position, trader.current_stop_loss, quote)
         if sl_fill is not None:
-            msg = execute_trade("EXIT", sl_fill, ts, abs(trader.position), exit_reason="STOP_LOSS")
+            msg = execute_trade("EXIT", sl_fill, ts, abs(trader.position), exit_reason="STOP_LOSS", quote=quote)
             if msg:
                 msg = f"[{sl_info}] " + msg
         elif sl_info == "STALE_OR_INVALID_BBO" and fallback_price is not None and trader.current_stop_loss:
@@ -842,14 +847,14 @@ def run_simulation(ticker="TMF"):
             fallback_slip = float(EXEC.get("market_slippage_pts", 1.0))
             side = 1 if trader.position > 0 else -1
             if (fallback_price - trader.current_stop_loss) * side <= 0:
-                msg = execute_trade("EXIT", fallback_price - side * fallback_slip, ts, abs(trader.position), exit_reason="STOP_LOSS")
+                msg = execute_trade("EXIT", fallback_price - side * fallback_slip, ts, abs(trader.position), exit_reason="STOP_LOSS", quote=quote)
                 if msg:
                     msg = "[FALLBACK_SL_CLOSE] " + msg
         if not msg and trader.position != 0:
             # 限價停利：多單需 bid >= TP、空單需 ask <= TP 才成交
             tp_fill, tp_info = bbo_sim.check_take_profit_fill(trader.position, trader.entry_price, TAKE_PROFIT_PTS, quote)
             if tp_fill is not None:
-                msg = execute_trade("EXIT", tp_fill, ts, abs(trader.position), exit_reason="TAKE_PROFIT")
+                msg = execute_trade("EXIT", tp_fill, ts, abs(trader.position), exit_reason="TAKE_PROFIT", quote=quote)
                 if msg:
                     msg = f"[{tp_info}] " + msg
         return msg
@@ -898,7 +903,7 @@ def run_simulation(ticker="TMF"):
                             # 仍須平倉才能登出，但標記為估計價，避免混入可信績效
                             close_reason = "MARKET_CLOSE_ESTIMATED"
                         console.print(f"[yellow]⚠️ No valid BBO at market close, exit priced from {px_source} ({close_reason})[/yellow]")
-                    execute_trade("EXIT", exit_px, now_dt, abs(trader.position), exit_reason=close_reason)
+                    execute_trade("EXIT", exit_px, now_dt, abs(trader.position), exit_reason=close_reason, quote=q_close)
 
                 # 2. 維持既有的收盤報告儲存與主檔合併流程
                 if session_was_open:
@@ -1155,7 +1160,7 @@ def run_simulation(ticker="TMF"):
                         if fill_price is not None:
                             console.print(f"[dim]🎯 Entry Signal ({entry_reason}): {entry_sig} @ {fill_price:.0f} [{fill_note}] | score={score:.1f} | SL={stop_loss_pts} / TP={TAKE_PROFIT_PTS}[/dim]")
                             be_arg = BREAK_EVEN_PTS if BREAK_EVEN_PTS > 0 else None
-                            res = execute_trade(entry_sig, fill_price, timestamp, MGMT["lots_per_trade"], stop_loss=stop_loss_pts, break_even_trigger=be_arg, entry_reason=entry_reason)
+                            res = execute_trade(entry_sig, fill_price, timestamp, MGMT["lots_per_trade"], stop_loss=stop_loss_pts, break_even_trigger=be_arg, entry_reason=entry_reason, quote=bbo_quote)
                             if res:
                                 last_entry_bar = timestamp
                                 _persist_state()
