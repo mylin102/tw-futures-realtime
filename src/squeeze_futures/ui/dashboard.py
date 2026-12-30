@@ -352,6 +352,30 @@ with st.sidebar:
 
 # 主標題
 st.title("📊 Squeeze Futures 3:1 即時交易監控")
+
+# 盤點紀錄提醒（放在最上方，避免忘記看）
+def _read_note(path: Path) -> str:
+    """盤點檔讀不到時只顯示提示，不讓整頁失敗。"""
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"⚠️ 無法讀取 {path.name}：{exc}" if path.exists() else ""
+
+
+_weekly_reports = sorted(
+    p for p in Path("exports/weekly").glob("review_*.md")
+    if re.fullmatch(r"review_\d{4}-\d{2}-\d{2}", p.stem)
+)
+_questions_file = Path("docs/OPEN_QUESTIONS.md")
+_questions = _read_note(_questions_file)
+_open_count = sum(1 for line in _questions.splitlines() if "| 開放 |" in line or "| 等資料 |" in line)
+_latest = _weekly_reports[-1] if _weekly_reports else None
+_age = (datetime.now().date() - datetime.strptime(_latest.stem[7:], "%Y-%m-%d").date()).days if _latest else None
+_note = f"📋 待查疑點 {_open_count} 條 ｜ " + (f"最新週報 {_latest.stem[7:]}" if _latest else "尚無週報（每週六 05:30 產生）") + "，詳見頁面最下方「盤點紀錄」"
+if _age is not None and _age > 7:
+    st.warning(_note + f" ⚠️ 週報已 {_age} 天未更新")
+else:
+    st.info(_note)
 if is_live:
     st.error("🔴 LIVE 實盤模式")
 else:
@@ -612,6 +636,19 @@ if not trades_df.empty:
     )
 else:
     st.info("所選日期尚無交易記錄")
+
+st.divider()
+st.subheader("📋 盤點紀錄")
+if _latest:
+    with st.expander(f"週報 {_latest.stem[7:]}", expanded=True):
+        st.markdown(_read_note(_latest))
+    for _older in reversed(_weekly_reports[-5:-1]):
+        with st.expander(f"週報 {_older.stem[7:]}"):
+            st.markdown(_read_note(_older))
+else:
+    st.info("尚無週報")
+with st.expander(f"待查疑點清單（未結 {_open_count} 條）"):
+    st.markdown(_questions or "找不到 docs/OPEN_QUESTIONS.md")
 
 st.divider()
 st.caption("資料來源：`logs/market_data/TMF_<日期>_indicators.csv` 與 `exports/trades/TMF_<日期>_trades.json`（備援 `logs/automation.log`）")
