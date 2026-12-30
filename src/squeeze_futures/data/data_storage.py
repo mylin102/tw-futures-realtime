@@ -158,6 +158,12 @@ class DataStorage:
                 'pnl_pts': t.get('pnl_pts', t.get('pnl_points', 0)),
                 'pnl_cash': t.get('pnl_cash', t.get('pnl', 0)),
                 'reason': t.get('reason', ''),  # STOP_LOSS, TAKE_PROFIT, VWAP, EOD
+                # timestamp 是觸發 K 棒時間；以下為實際執行時間與當下盤口
+                'exec_time': t.get('exec_time', ''),
+                'bid': t.get('bid'),
+                'ask': t.get('ask'),
+                'quote_time': t.get('quote_time'),
+                'bbo_quality': t.get('bbo_quality', ''),
             }
             standardized.append(std)
         
