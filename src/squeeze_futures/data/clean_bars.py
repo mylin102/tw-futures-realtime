@@ -7,12 +7,12 @@
 from __future__ import annotations
 
 import os
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
 
-from squeeze_futures.utils.date_utils import get_session_date_str
+from squeeze_futures.utils.date_utils import get_session_date_str, kbar_session
 
 DAY_BARS = 300    # 08:46 ~ 13:45
 NIGHT_BARS = 840  # 15:01 ~ 次日 05:00
@@ -43,17 +43,20 @@ def session_rows(df: pd.DataFrame, trading_day: str) -> pd.DataFrame:
 
 
 def quality_of(df: pd.DataFrame) -> dict:
-    day = sum(1 for ts in df.index if time(8, 45) < ts.time() <= time(13, 45))
-    bad = (
+    sessions = [kbar_session(ts) for ts in df.index]
+    day, night = sessions.count("DAY"), sessions.count("NIGHT")
+    broken = (
         (df["Low"] > df[["Open", "Close"]].min(axis=1))
         | (df["High"] < df[["Open", "Close"]].max(axis=1))
         | (df["Low"] <= 0)
     )
+    bad = broken[[s != "OFF" for s in sessions]]  # 盤外壞列不影響完整性
     return {
         "day_bars": day,
-        "night_bars": len(df) - day,
+        "night_bars": night,
+        "off_session_bars": len(df) - day - night,  # 盤外列保留於檔案，不影響完整性
         "bad_ohlc": int(bad.sum()),
-        "complete": bool(day == DAY_BARS and len(df) - day == NIGHT_BARS and not bad.any()),
+        "complete": bool(day == DAY_BARS and night == NIGHT_BARS and not bad.any()),
     }
 
 

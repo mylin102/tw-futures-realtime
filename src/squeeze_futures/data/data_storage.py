@@ -164,6 +164,7 @@ class DataStorage:
                 'ask': t.get('ask'),
                 'quote_time': t.get('quote_time'),
                 'bbo_quality': t.get('bbo_quality', ''),
+                'check_gap_secs': t.get('check_gap_secs'),
             }
             standardized.append(std)
         

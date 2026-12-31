@@ -27,7 +27,7 @@ def test_report_pairs_trades_and_lists_data_gaps(tmp_path):
 
     report = build_report(tmp_path, date(2027, 1, 2))
 
-    assert "累計（2026-12-31 09:48 起）：1 筆，0 勝 1 敗，-60 點" in report
+    assert "累計（2026-12-31 17:30 起）：1 筆，0 勝 1 敗，-60 點" in report
     assert "持倉中位數 2 分" in report
     assert "2026-12-30 TMFA7 不完整" in report and "2026-12-31 缺檔" in report
     assert "2027-01-02" not in report.split("1 分 K 資料：")[1].split("\n")[0]
@@ -66,5 +66,5 @@ def test_trades_before_the_bar_fix_are_reported_separately(tmp_path):
 
     report = build_report(tmp_path, date(2027, 1, 2))
 
-    assert "累計（2026-12-31 09:48 起）：沒有成交" in report
-    assert "舊 K 棒期間（不併入）：1 筆" in report
+    assert "累計（2026-12-31 17:30 起）：沒有成交" in report
+    assert "修正前（不併入）：1 筆" in report

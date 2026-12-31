@@ -32,6 +32,7 @@ from squeeze_futures.utils.session_guards import (
 
 console = Console()
 CLEAN_CAPTURE_DELAY_SECS = 60
+RISK_CHECK_SECS = 1  # 持倉時停損停利的檢查間隔
 
 # 初始化數據儲存
 data_storage = get_storage("TMF")
@@ -502,6 +503,8 @@ def run_simulation(ticker="TMF"):
     # 僅 PAPER 模式持久化（LIVE 以券商部位為準），WEEKEND_TEST 不得污染狀態檔
     persist_state = not LIVE_TRADING and os.getenv("WEEKEND_TEST") != "1"
     last_known_price = None
+    last_risk_check_at = None
+    check_gap_secs = None
 
     def _persist_state():
         if not persist_state:
@@ -590,6 +593,8 @@ def run_simulation(ticker="TMF"):
                 'ask': quote.ask if quote is not None else None,
                 'quote_time': quote.timestamp.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] if quote is not None else None,
                 'bbo_quality': quote.quality if quote is not None else "NONE",
+                # 出場距上一次停損停利檢查的秒數，用來分辨滑價來自檢查延遲或行情跳價
+                'check_gap_secs': check_gap_secs if signal in {"EXIT", "PARTIAL_EXIT"} else None,
             })
         
         # 🚀 發送交易通知（LIVE: email, PAPER: console）
@@ -835,6 +840,10 @@ def run_simulation(ticker="TMF"):
 
     def _bbo_stop_or_tp(ts, quote, fallback_price=None):
         """以盤口檢查固定停損與停利；盤口失效時僅在有新鮮 K 棒收盤價時做停損回退。"""
+        nonlocal last_risk_check_at, check_gap_secs
+        checked_at = time.time()
+        check_gap_secs = None if last_risk_check_at is None else round(checked_at - last_risk_check_at, 1)
+        last_risk_check_at = checked_at
         msg = None
         # 多單用 bid 觸發停損並以實際 bid 成交；空單用 ask 觸發停損並以實際 ask 成交
         sl_fill, sl_info = bbo_sim.check_stop_loss_fill(trader.position, trader.current_stop_loss, quote)
@@ -873,6 +882,20 @@ def run_simulation(ticker="TMF"):
             console.print(f"[bold yellow]{msg}[/bold yellow]")
             has_tp1_hit = False
             _persist_state()
+
+    def _wait_for_next_poll():
+        """等下一輪；持有模擬部位時改為每秒檢查停損停利（同一執行緒，部位只有一個寫入者）。"""
+        nonlocal last_risk_check_at
+        waited = 0
+        if USE_BBO_SIM and not live_ready and contract is not None:
+            while trader.position != 0 and waited < POLL_INTERVAL:
+                time.sleep(RISK_CHECK_SECS)
+                waited += RISK_CHECK_SECS
+                _risk_check_without_bars()
+        if trader.position == 0:
+            last_risk_check_at = None
+        if waited < POLL_INTERVAL:
+            time.sleep(POLL_INTERVAL - waited)
 
     last_stale_warning = 0.0
 
@@ -1036,13 +1059,13 @@ def run_simulation(ticker="TMF"):
                     if consecutive_empty_polls >= 2:
                         shioaji.connection_dropped = True
                     _risk_check_without_bars()
-                    time.sleep(POLL_INTERVAL)
+                    _wait_for_next_poll()
                     continue
 
             if "5m" not in processed_data or "15m" not in processed_data:
                 if is_weekend_test: break
                 _risk_check_without_bars()
-                time.sleep(POLL_INTERVAL)
+                _wait_for_next_poll()
                 continue
                 
             df_5m, df_15m = processed_data["5m"], processed_data["15m"]
@@ -1167,7 +1190,7 @@ def run_simulation(ticker="TMF"):
 
             if trader.position != 0:
                 _persist_state()  # 保存移動停損與最新價
-            time.sleep(POLL_INTERVAL)
+            _wait_for_next_poll()
 
     except KeyboardInterrupt: pass
     finally:
