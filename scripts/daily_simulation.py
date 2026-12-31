@@ -61,7 +61,7 @@ def check_trend_breakout_signal(df_5m: pd.DataFrame, df_15m: pd.DataFrame) -> di
 def drop_unclosed_bars(df: pd.DataFrame, now: datetime | None = None, settle_buffer_secs: float = 5.0) -> pd.DataFrame:
     """
     過濾尚未收盤完成的 K 棒（避免拿盤中跳動的下影線/上影線提前觸發假訊號）。
-    shioaji_client 使用 resample(rule, label="right", closed="left")，
+    shioaji_client 使用 resample(rule, label="right", closed="right")（1m 的 ts 是分鐘終點），
     每根 K 棒的 index 即為收盤時間（例如 17:30~17:35 的棒子標記為 17:35:00）；
     加上 settle_buffer_secs（預設 5 秒）緩衝以防本機時鐘誤差或最後一分鐘尚未定稿。
     """
