@@ -40,6 +40,7 @@ except ImportError:
     sj = None
 
 load_dotenv()
+from squeeze_futures.utils.date_utils import kbar_session
 logger = logging.getLogger(__name__)
 
 INTERVAL_MAP = {
@@ -50,6 +51,9 @@ INTERVAL_MAP = {
     "60m": "1h",
     "1h": "1h",
 }
+
+SNAPSHOT_MIN_INTERVAL_SECS = 5  # BBO 快照最短補抓間隔
+
 
 def _kbars_end_date() -> str:
     """
@@ -70,6 +74,7 @@ class ShioajiClient:
         self._latest_bbo: Dict[str, Any] = {}  # 儲存各合約最新即時 BidAskFOPv1 五檔報價（BBOQuote）
         self._bidask_contracts: Dict[str, Any] = {}  # 記錄已訂閱 BidAsk 的合約，供重連後自動重訂
         self._kbar_1m_cache: Dict[str, pd.DataFrame] = {}  # 1m 原始 K 棒記憶體快取（避免每輪重拉 30 天吃爆 500MB 流量）
+        self._last_snapshot_at: Dict[str, float] = {}  # BBO 快照補抓限流
         self._last_kbars_fetch_at: Dict[str, float] = {}  # 各商品上次呼叫 api.kbars() 的時間戳（120 秒限流）
         self.connection_dropped: bool = False  # 由 Shioaji event_callback 或斷線偵測標記
         self._reconnect_lock = threading.Lock()  # 防止並發重複重連
@@ -310,6 +315,11 @@ class ShioajiClient:
         if not self.is_logged_in or contract is None or self.api is None:
             return BBOQuote(None, None, "DATA_QUALITY_BLOCKED", now)
 
+        # 持倉時風控每秒呼叫一次；快照失敗或無效時不得跟著每秒重打
+        if time.time() - self._last_snapshot_at.get(code, 0.0) < SNAPSHOT_MIN_INTERVAL_SECS:
+            return BBOQuote(None, None, "DATA_QUALITY_BLOCKED", now)
+        self._last_snapshot_at[code] = time.time()
+
         try:
             snaps = self.api.snapshots([contract])
             if snaps:
@@ -395,12 +405,14 @@ class ShioajiClient:
         # ts==T 那一分鐘可能在走完前就被抓進快取，因此只有快取裡出現 T 之後的分鐘才放行桶 T；
         # 代價是每盤最後一根要到下一盤開盤後才放行（收盤時本來就不進場）。
         last_1m_ts = cached_1m.index[-1]
+        # 盤外的零星分鐘（例如 13:46）不進指標，但仍可作為前一根已定稿的證據
+        session_1m = cached_1m[[kbar_session(ts) != "OFF" for ts in cached_1m.index]]
         for iv in intervals:
             rule = INTERVAL_MAP.get(iv, iv)
             if rule == "1min":
                 out[iv] = cached_1m.copy()
             else:
-                resampled = cached_1m.resample(rule, label="right", closed="right").agg({
+                resampled = session_1m.resample(rule, label="right", closed="right").agg({
                     "Open": "first",
                     "High": "max",
                     "Low": "min",
@@ -571,6 +583,7 @@ class ShioajiClient:
         self._latest_bbo.clear()
         self._kbar_1m_cache.clear()
         self._last_kbars_fetch_at.clear()
+        self._last_snapshot_at = {}
         
         if self.api:
             try:

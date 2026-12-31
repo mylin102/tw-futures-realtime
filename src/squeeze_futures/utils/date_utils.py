@@ -124,6 +124,16 @@ def is_taifex_trading_session(
     return get_taifex_session_label(dt, holidays=holidays) != "CLOSED"
 
 
+def kbar_session(ts) -> str:
+    """依 1 分 K 的時間戳（分鐘終點）分盤：'DAY' (08:45,13:45]、'NIGHT' (15:00,05:00]，其餘 'OFF'。"""
+    minutes = ts.hour * 60 + ts.minute + (ts.second + ts.microsecond / 1e6) / 60
+    if 8 * 60 + 45 < minutes <= 13 * 60 + 45:
+        return "DAY"
+    if minutes > 15 * 60 or minutes <= 5 * 60:
+        return "NIGHT"
+    return "OFF"
+
+
 def get_taifex_session_label(
     dt: Optional[Union[datetime, pd.Timestamp]] = None,
     holidays: Optional[Iterable[str]] = None,
