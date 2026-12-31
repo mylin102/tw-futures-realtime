@@ -14,8 +14,8 @@ def test_report_pairs_trades_and_lists_data_gaps(tmp_path):
     (trades / "TMF_20261224_trades.json").write_text(json.dumps([
         {"type": "SELL"}, {"type": "EXIT", "pnl_cash": -999.0, "pnl_pts": -99}]))
     (trades / "TMF_20261229_trades.json").write_text(json.dumps([
-        {"type": "BUY", "exec_time": "2026-12-29 08:55:14"},
-        {"type": "EXIT", "exec_time": "2026-12-29 08:57:15", "pnl_cash": -655.5, "pnl_pts": -60,
+        {"type": "BUY", "exec_time": "2027-01-04 08:55:14"},
+        {"type": "EXIT", "exec_time": "2027-01-04 08:57:15", "pnl_cash": -655.5, "pnl_pts": -60,
          "reason": "STOP_LOSS"}]))
     clean = tmp_path / "data" / "clean" / "TMF_1m"
     clean.mkdir(parents=True)
@@ -27,7 +27,7 @@ def test_report_pairs_trades_and_lists_data_gaps(tmp_path):
 
     report = build_report(tmp_path, date(2027, 1, 2))
 
-    assert "累計（2026-12-29 起）：1 筆，0 勝 1 敗，-60 點" in report
+    assert "累計（2026-12-31 09:48 起）：1 筆，0 勝 1 敗，-60 點" in report
     assert "持倉中位數 2 分" in report
     assert "2026-12-30 TMFA7 不完整" in report and "2026-12-31 缺檔" in report
     assert "2027-01-02" not in report.split("1 分 K 資料：")[1].split("\n")[0]
@@ -55,3 +55,16 @@ def test_partial_exits_next_week_file_and_bad_quality_rows(tmp_path):
     assert "TMFA7 資料檔不存在" in report and "TMFB7 不完整" in report
     assert "quality.csv 第 4 行無法解析" in report
     assert "本週：沒有成交" in build_report(tmp_path, date(2027, 1, 9))
+
+
+def test_trades_before_the_bar_fix_are_reported_separately(tmp_path):
+    trades = tmp_path / "exports" / "trades"
+    trades.mkdir(parents=True)
+    (trades / "TMF_20261231_trades.json").write_text(json.dumps([
+        {"type": "BUY", "exec_time": "2026-12-30 19:30:00"},
+        {"type": "EXIT", "exec_time": "2026-12-30 20:40:00", "pnl_cash": 100.0, "pnl_pts": 10}]))
+
+    report = build_report(tmp_path, date(2027, 1, 2))
+
+    assert "累計（2026-12-31 09:48 起）：沒有成交" in report
+    assert "舊 K 棒期間（不併入）：1 筆" in report

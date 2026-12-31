@@ -17,7 +17,8 @@ sys.path.insert(0, str(BASE_DIR / "src"))
 
 from squeeze_futures.utils.date_utils import is_holiday_or_weekend  # noqa: E402
 
-START_DAY = date(2026, 12, 29)  # 更早的成交是修正前產生的
+START_DAY = date(2026, 12, 29)  # 1 分 K 資料與成交紀錄的起點
+STATS_START = "2026-12-31 09:48:00"  # K 棒分桶修正上線；之前進場的成交不併入統計
 TARGET_TRADES = 50
 
 
@@ -107,14 +108,17 @@ def _summary(trips: list[dict]) -> str:
 
 
 def build_report(base_dir: Path, today: date) -> str:
-    trips, orphans = load_round_trips(base_dir)
+    all_trips, orphans = load_round_trips(base_dir)
+    trips = [t for t in all_trips if t["entry_time"] >= STATS_START]
+    older = [t for t in all_trips if t["entry_time"] < STATS_START]
     week = [t for t in trips if in_week(t, today)]
     gaps = data_gaps(base_dir, today)
     lines = [
         f"# 週報 {today}",
         "",
         f"- 本週：{_summary(week)}",
-        f"- 累計（{START_DAY} 起）：{_summary(trips)}",
+        f"- 累計（{STATS_START[:16]} 起）：{_summary(trips)}",
+        f"- 舊 K 棒期間（不併入）：{_summary(older)}",
         f"- 樣本進度：{len(trips)} / {TARGET_TRADES} 筆（未滿前不改策略參數）",
         f"- 1 分 K 資料：{'、'.join(gaps) if gaps else '全部完整'}",
         *([f"- ⚠️ {orphans} 筆進場沒有對應的出場紀錄"] if orphans else []),
